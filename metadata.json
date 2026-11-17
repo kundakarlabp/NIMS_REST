@@ -1,0 +1,6 @@
+{
+  "name": "NIMS REST",
+  "description": "CR-first NIMS HBIMS REST results fetcher with on-device PDF parsing, Google Drive patient folder sync, and one-tap ChatGPT clinical export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
