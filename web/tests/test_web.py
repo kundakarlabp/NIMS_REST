@@ -106,6 +106,7 @@ def test_only_fixed_nims_pdf_path_and_safe_tokens():
     assert nims.report_url({"fileName": "safe.pdf"}).endswith("fileName=safe.pdf")
 
 def test_web_fails_closed_without_staff_access(monkeypatch):
+    monkeypatch.setenv("NIMS_PATIENT_ACCESS_ENABLED", "true")
     monkeypatch.delenv("NIMS_WEB_USERNAME", raising=False)
     monkeypatch.delenv("NIMS_WEB_PASSWORD", raising=False)
     client = TestClient(nims.app)
@@ -118,6 +119,7 @@ def test_web_fails_closed_without_staff_access(monkeypatch):
     assert "no-store" in ok.headers["cache-control"]
 
 def test_fetch_and_authenticated_pdf_download(monkeypatch):
+    monkeypatch.setenv("NIMS_PATIENT_ACCESS_ENABLED", "true")
     monkeypatch.setenv("NIMS_WEB_USERNAME", "clinician")
     monkeypatch.setenv("NIMS_WEB_PASSWORD", "synthetic-long-password")
     monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
@@ -138,3 +140,29 @@ def test_fetch_and_authenticated_pdf_download(monkeypatch):
     assert document.status_code == 200
     assert document.content.startswith(b"%PDF-")
     assert "no-store" in document.headers["cache-control"]
+
+def test_preview_mode_blocks_patient_data_even_when_credentials_are_set(monkeypatch):
+    monkeypatch.setenv("NIMS_PATIENT_ACCESS_ENABLED", "false")
+    monkeypatch.setenv("NIMS_WEB_USERNAME", "clinician")
+    monkeypatch.setenv("NIMS_WEB_PASSWORD", "synthetic-long-password")
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("NIMS retrieval must never run in preview mode")
+    monkeypatch.setattr(nims, "retrieve", fail_if_called)
+    client = TestClient(nims.app)
+    home = client.get("/")
+    assert home.status_code == 200
+    assert "Preview mode" in home.text
+    assert "disabled" in home.text
+    assert "no-store" in home.headers["cache-control"]
+    resp = client.post("/fetch", data={"cr": CR},
+                       auth=("clinician", "synthetic-long-password"))
+    assert resp.status_code == 503
+    assert "disabled" in resp.json()["detail"]
+    download = client.get("/download/synthetic", auth=("clinician", "synthetic-long-password"))
+    assert download.status_code == 503
+
+def test_preview_mode_is_default_off(monkeypatch):
+    monkeypatch.delenv("NIMS_PATIENT_ACCESS_ENABLED", raising=False)
+    assert nims.patient_access_enabled() is False
+    monkeypatch.setenv("NIMS_PATIENT_ACCESS_ENABLED", "TRUE")
+    assert nims.patient_access_enabled() is True
