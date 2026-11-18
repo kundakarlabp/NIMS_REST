@@ -14,7 +14,7 @@ services:
         value: 3.12.9
       - key: NIMS_HOSPITAL_CODE
         value: "33101"
-      - key: NIMS_WEB_USERNAME
-        sync: false
-      - key: NIMS_WEB_PASSWORD
-        sync: false
+      # Explicit preview lock. No patient lookup, PDF download or Drive upload.
+      # Staff credentials intentionally absent from the initial free deployment.
+      - key: NIMS_PATIENT_ACCESS_ENABLED
+        value: "false"
