@@ -1,0 +1,20 @@
+# Independent NIMS_REST web app; free-tier proof of concept.
+# Never set hospital login cookies or clinical records here.
+services:
+  - type: web
+    name: nims-rest-results
+    runtime: python
+    plan: free
+    rootDir: web
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.9
+      - key: NIMS_HOSPITAL_CODE
+        value: "33101"
+      - key: NIMS_WEB_USERNAME
+        sync: false
+      - key: NIMS_WEB_PASSWORD
+        sync: false
