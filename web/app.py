@@ -42,6 +42,14 @@ basic = HTTPBasic(auto_error=False)
 downloads = OrderedDict()
 download_lock = threading.Lock()
 
+def patient_access_enabled() -> bool:
+    """Explicitly opt in only after institutional security validation."""
+    return os.getenv("NIMS_PATIENT_ACCESS_ENABLED", "").strip().lower() == "true"
+
+def require_patient_access():
+    if not patient_access_enabled():
+        raise HTTPException(503, "Patient-data access is disabled pending security validation")
+
 def require_staff(c: HTTPBasicCredentials | None = Depends(basic)):
     username = os.getenv("NIMS_WEB_USERNAME", "")
     password = os.getenv("NIMS_WEB_PASSWORD", "")
@@ -248,12 +256,13 @@ def retrieve(cr, client):
 
 CSS = """<style>body{font-family:system-ui,sans-serif;max-width:960px;margin:30px auto;padding:0 16px;color:#1b2533;background:#f7f8fa}main{background:white;border:1px solid #dde2e8;border-radius:12px;padding:24px}h1{font-size:1.5rem}form{display:flex;gap:10px;flex-wrap:wrap;margin:20px 0}input{padding:12px;flex:1;min-width:200px;border:1px solid #bac5d0;border-radius:7px}button,a.download{padding:12px 17px;color:#fff;background:#155bad;border:0;border-radius:7px;text-decoration:none;cursor:pointer}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:9px 4px;border-bottom:1px solid #e6eaf0}small,.muted{color:#5e6875}.notice{background:#fff7e4;padding:11px;border:1px solid #eadab5;border-radius:7px;margin:12px 0}</style>"""
 
-def page(body):
+def page(body, *, allow_fetch=True):
+    disabled = "" if allow_fetch else " disabled"
     content = ("<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
                "<title>NIMS REST</title>" + CSS + "</head><body><main><h1>NIMS REST Results</h1>"
                "<p class='muted'>CR lookup · Original reports · Authorized staff only</p>"
-               "<form method='post' action='/fetch'><input name='cr' aria-label='15-digit CR' placeholder='15-digit CR number' pattern='[0-9]{15}' maxlength='15' inputmode='numeric' autocomplete='off' required>"
-               "<button type='submit'>Fetch all available reports</button></form>" + body + "</main></body></html>")
+               "<form method='post' action='/fetch'><input name='cr' aria-label='15-digit CR' placeholder='15-digit CR number' pattern='[0-9]{15}' maxlength='15' inputmode='numeric' autocomplete='off' required" + disabled + ">"
+               "<button type='submit'" + disabled + ">Fetch all available reports</button></form>" + body + "</main></body></html>")
     return protect(HTMLResponse(content))
 
 @app.get("/health")
@@ -261,11 +270,14 @@ def health():
     return {"status": "ok"}
 
 @app.get("/")
-def home(_=Depends(require_staff)):
+def home(c: HTTPBasicCredentials | None = Depends(basic)):
+    if not patient_access_enabled():
+        return page("<div class='notice'>Preview mode: patient lookup, report downloads and Drive upload are disabled until security validation.</div>", allow_fetch=False)
+    require_staff(c)
     return page("<p>Original NIMS PDFs are combined only when the document itself contains a matching CR. Unavailable reports remain visibly listed.</p>")
 
 @app.post("/fetch")
-def fetch(cr: str = Form(...), _=Depends(require_staff)):
+def fetch(cr: str = Form(...), __=Depends(require_patient_access), _=Depends(require_staff)):
     if not CR.fullmatch(cr):
         return page("<div class='notice'>Please enter exactly 15 digits.</div>")
     try:
@@ -305,7 +317,7 @@ def fetch(cr: str = Form(...), _=Depends(require_staff)):
     return page(body)
 
 @app.get("/download/{token}")
-def download(token: str, _=Depends(require_staff)):
+def download(token: str, __=Depends(require_patient_access), _=Depends(require_staff)):
     with download_lock:
         stored = downloads.get(token)
     if not stored or time.monotonic() - stored[0] > 900:
