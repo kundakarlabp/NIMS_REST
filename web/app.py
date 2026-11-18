@@ -1,0 +1,316 @@
+"""Independent, staff-protected CR-number NIMS REST web viewer.
+
+Uses only reportList and original report URLs NIMS makes accessible; never
+bypasses hospital authentication or assumes catalogue metadata are results.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import io
+import json
+import os
+import re
+import secrets
+import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from html import escape
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
+
+import httpx
+from fastapi import Depends, FastAPI, Form, HTTPException
+from fastapi.responses import HTMLResponse, Response
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from pypdf import PdfReader, PdfWriter
+
+LIST_URL = "https://nimsts.edu.in/HBIMS/services/restful/invService/reportList"
+PDF_URL = "https://www.nimsts.edu.in/HISInvestigationG5/new_investigation/invDuplicateResultReportPrinting.cnt"
+HOSTS = {"nimsts.edu.in", "www.nimsts.edu.in"}
+CR = re.compile(r"^\d{15}$")
+TOKEN = re.compile(r"^[A-Za-z0-9_.-]{1,200}$")
+PDF_CR = re.compile(r"\b(?:PAT(?:IENT)?\s*)?CR\s*(?:NO\.?|NUMBER|#)?\s*[:=\-]?\s*(\d{15})\b", re.I)
+TITLE_KEYS = ("reportName", "testname", "testName", "investigationName", "test_name", "investigation", "name")
+DATE_KEYS = ("reportdate", "reportedDate", "reportDate", "resultDate", "collectionDate", "date")
+CR_KEYS = ("crNo", "cr_no", "crNumber", "patientCrNo", "patCrNo", "patient_cr_no")
+URL_KEYS = ("reportUrl", "report_url", "pdfUrl", "pdf_url", "downloadUrl", "url")
+TOKEN_KEYS = ("fileName", "file_name", "reportToken", "report_token", "pdfFileName", "token")
+
+app = FastAPI(title="NIMS REST Results", docs_url=None, redoc_url=None, openapi_url=None)
+basic = HTTPBasic(auto_error=False)
+downloads = OrderedDict()
+download_lock = threading.Lock()
+
+def require_staff(c: HTTPBasicCredentials | None = Depends(basic)):
+    username = os.getenv("NIMS_WEB_USERNAME", "")
+    password = os.getenv("NIMS_WEB_PASSWORD", "")
+    if not username or not password:
+        raise HTTPException(503, "Staff access has not been configured")
+    if not c or not hmac.compare_digest(c.username.encode(), username.encode()) or not hmac.compare_digest(c.password.encode(), password.encode()):
+        raise HTTPException(401, "Authorized staff only", headers={"WWW-Authenticate": 'Basic realm="NIMS REST"'})
+
+def protect(response):
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+def first(obj, keys):
+    if not isinstance(obj, dict):
+        return ""
+    values = {str(key).lower(): value for key, value in obj.items()}
+    for key in keys:
+        value = values.get(key.lower())
+        if value is not None and not isinstance(value, (dict, list)) and str(value).strip().lower() not in ("", "null", "none"):
+            return str(value).strip()
+    return ""
+
+def catalogue(payload):
+    choices = []
+    def walk(node, level=0):
+        if level > 6:
+            return
+        if isinstance(node, list):
+            rows = [v for v in node if isinstance(v, dict)]
+            if rows:
+                score = sum(3 * bool(first(r, TITLE_KEYS)) + bool(first(r, DATE_KEYS)) +
+                            2 * bool(first(r, URL_KEYS + TOKEN_KEYS)) for r in rows[:20])
+                choices.append((score, rows))
+            for item in node:
+                if isinstance(item, (list, dict)):
+                    walk(item, level + 1)
+        elif isinstance(node, dict):
+            for item in node.values():
+                if isinstance(item, (list, dict)):
+                    walk(item, level + 1)
+    walk(payload)
+    return max(choices, key=lambda x: (x[0], len(x[1])))[1][:500] if choices else []
+
+def patient_crs(payload, rows):
+    objects = [payload] if isinstance(payload, dict) else []
+    if isinstance(payload, dict):
+        objects.extend(payload.get(k) for k in ("patient", "patientDetails", "patient_details", "data"))
+    values = [first(row, CR_KEYS) for row in objects + rows]
+    return {re.sub(r"\D", "", value) for value in values if value}
+
+def allowed(url, *, document=False):
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or parsed.hostname not in HOSTS or parsed.username or parsed.password or parsed.port not in (None, 443):
+            return False
+        if document:
+            q = parse_qs(parsed.query)
+            return (parsed.path == urlsplit(PDF_URL).path
+                    and q.get("hmode", [""])[0].upper() == "PRINTREPORT" and bool(q.get("fileName", [""])[0]))
+        return True
+    except ValueError:
+        return False
+
+def report_url(row):
+    raw = first(row, URL_KEYS)
+    if raw:
+        candidate = urljoin("https://www.nimsts.edu.in", raw)
+        if allowed(candidate, document=True):
+            return candidate
+        if not TOKEN.fullmatch(raw) or ".." in raw:
+            return None
+        token = raw
+    else:
+        token = first(row, TOKEN_KEYS)
+    if not TOKEN.fullmatch(token) or ".." in token:
+        return None
+    return PDF_URL + "?hmode=PRINTREPORT&fileName=" + token
+
+def get_nims(client, url, size_limit):
+    # Block cross-domain redirects BEFORE requests; do not forward cookies.
+    for _ in range(4):
+        if not allowed(url):
+            raise ValueError("Untrusted NIMS destination")
+        with client.stream("GET", url, follow_redirects=False) as r:
+            if r.status_code in (301, 302, 303, 307, 308):
+                new_url = urljoin(url, r.headers.get("location", ""))
+                if not allowed(new_url):
+                    raise ValueError("NIMS redirected off approved hosts")
+                if "loginlogin.action" in urlsplit(new_url).path.lower():
+                    raise PermissionError("Hospital login is required for this report")
+                url = new_url
+                continue
+            if r.status_code in (401, 403):
+                raise PermissionError("Hospital login is required for this report")
+            r.raise_for_status()
+            data = bytearray()
+            for chunk in r.iter_bytes():
+                data.extend(chunk)
+                if len(data) > size_limit:
+                    raise ValueError("Response exceeded size limit")
+            body = bytes(data)
+            if not body.startswith(b"%PDF-"):
+                snippet = body[:12000].lower()
+                if b"loginlogin.action" in snippet or (b"password" in snippet and (b"captcha" in snippet or b"username" in snippet or b"user id" in snippet)):
+                    raise PermissionError("NIMS returned its login page")
+            return body
+    raise ValueError("Too many NIMS redirects")
+
+def verify_pdf(blob, cr):
+    if not blob.startswith(b"%PDF-"):
+        return False, "not_pdf", None
+    try:
+        pdf = PdfReader(io.BytesIO(blob), strict=False)
+        if not 0 < len(pdf.pages) <= 1200:
+            return False, "invalid_pdf", None
+        found = set()
+        for page in pdf.pages:
+            found.update(PDF_CR.findall(page.extract_text() or ""))
+        if found - {cr}:
+            return False, "wrong_patient", None
+        if cr not in found:
+            return False, "identity_unverified", None
+        return True, "verified", pdf
+    except Exception:
+        return False, "unreadable_pdf", None
+
+@dataclass
+class Result:
+    cr: str
+    rows: list[dict] = field(default_factory=list)
+    verified: int = 0
+    pdf: bytes = b""
+    drive_status: str = "Not configured"
+    warnings: list[str] = field(default_factory=list)
+    @property
+    def complete(self):
+        return bool(self.rows) and self.verified == len(self.rows)
+
+def retrieve(cr, client):
+    if not CR.fullmatch(cr):
+        raise ValueError("CR number must have exactly 15 digits")
+    url = LIST_URL + "?" + urlencode({"crNo": cr, "hosCode": os.getenv("NIMS_HOSPITAL_CODE", "33101")})
+    try:
+        payload = json.loads(get_nims(client, url, 4_000_000))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError("NIMS reportList returned non-JSON data; hospital authentication may be required") from exc
+    rows = catalogue(payload)
+    returned_crs = patient_crs(payload, rows)
+    if returned_crs and returned_crs != {cr}:
+        raise ValueError("Conflicting patient CR in report catalogue; stopped")
+    result = Result(cr)
+    writer = PdfWriter()
+    cached = {}
+    hashes = set()
+    pages = 0
+    for index, raw in enumerate(rows):
+        row = {"index": index + 1, "title": (first(raw, TITLE_KEYS) or "Investigation report")[:160],
+               "date": first(raw, DATE_KEYS)[:60], "status": "metadata_only"}
+        result.rows.append(row)
+        source = report_url(raw)
+        if not source:
+            continue
+        if source not in cached:
+            try:
+                blob = get_nims(client, source, 25_000_000)
+                ok, status, pdf = verify_pdf(blob, cr)
+                cached[source] = (ok, status, pdf, blob)
+            except PermissionError:
+                cached[source] = (False, "nims_login_required", None, b"")
+            except (ValueError, httpx.HTTPError):
+                cached[source] = (False, "fetch_failed", None, b"")
+        ok, status, pdf, blob = cached[source]
+        row["status"] = status
+        if not ok:
+            continue
+        signature = hashlib.sha256(blob).hexdigest()
+        if signature in hashes:
+            row["status"] = "duplicate_source"
+            continue
+        if pages + len(pdf.pages) > 1200:
+            row["status"] = "size_limit"
+            continue
+        hashes.add(signature)
+        pages += len(pdf.pages)
+        writer.append(pdf, outline_item=(row["title"] + " " + row["date"])[:130])
+        result.verified += 1
+    if result.verified:
+        out = io.BytesIO()
+        writer.write(out)
+        if out.tell() <= 100_000_000:
+            result.pdf = out.getvalue()
+        else:
+            result.verified = 0
+            result.warnings.append("Combined PDF exceeds size limit")
+    if not result.complete:
+        result.warnings.append("Partial results: reports without an accessible, independently CR-verified PDF are excluded.")
+    if not result.rows:
+        result.warnings.append("NIMS returned no catalogue rows; cannot establish report completeness.")
+    return result
+
+CSS = """<style>body{font-family:system-ui,sans-serif;max-width:960px;margin:30px auto;padding:0 16px;color:#1b2533;background:#f7f8fa}main{background:white;border:1px solid #dde2e8;border-radius:12px;padding:24px}h1{font-size:1.5rem}form{display:flex;gap:10px;flex-wrap:wrap;margin:20px 0}input{padding:12px;flex:1;min-width:200px;border:1px solid #bac5d0;border-radius:7px}button,a.download{padding:12px 17px;color:#fff;background:#155bad;border:0;border-radius:7px;text-decoration:none;cursor:pointer}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:9px 4px;border-bottom:1px solid #e6eaf0}small,.muted{color:#5e6875}.notice{background:#fff7e4;padding:11px;border:1px solid #eadab5;border-radius:7px;margin:12px 0}</style>"""
+
+def page(body):
+    content = ("<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+               "<title>NIMS REST</title>" + CSS + "</head><body><main><h1>NIMS REST Results</h1>"
+               "<p class='muted'>CR lookup · Original reports · Authorized staff only</p>"
+               "<form method='post' action='/fetch'><input name='cr' aria-label='15-digit CR' placeholder='15-digit CR number' pattern='[0-9]{15}' maxlength='15' inputmode='numeric' autocomplete='off' required>"
+               "<button type='submit'>Fetch all available reports</button></form>" + body + "</main></body></html>")
+    return protect(HTMLResponse(content))
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+@app.get("/")
+def home(_=Depends(require_staff)):
+    return page("<p>Original NIMS PDFs are combined only when the document itself contains a matching CR. Unavailable reports remain visibly listed.</p>")
+
+@app.post("/fetch")
+def fetch(cr: str = Form(...), _=Depends(require_staff)):
+    if not CR.fullmatch(cr):
+        return page("<div class='notice'>Please enter exactly 15 digits.</div>")
+    try:
+        with httpx.Client(timeout=httpx.Timeout(30, connect=10), follow_redirects=False) as client:
+            result = retrieve(cr, client)
+    except (ValueError, PermissionError, httpx.HTTPError) as exc:
+        message = "NIMS hospital authentication is required." if isinstance(exc, PermissionError) else str(exc)
+        return page("<div class='notice'>" + escape(message) + "</div>")
+    token = ""
+    if result.pdf:
+        token = secrets.token_urlsafe(20)
+        with download_lock:
+            now = time.monotonic()
+            for key, (created, _) in list(downloads.items()):
+                if now - created > 900:
+                    downloads.pop(key, None)
+            while len(downloads) >= 3:
+                downloads.popitem(last=False)
+            downloads[token] = (now, result)
+        try:
+            from drive import upload_combined_pdf
+            result.drive_status = upload_combined_pdf(cr, result.pdf, result.rows)
+        except Exception:
+            result.drive_status = "Upload failed; download still available"
+    link = ("<p><a class='download' href='/download/" + token + "'>Download combined original PDFs</a></p>"
+            if token else "<div class='notice'>No verified original PDF available.</div>")
+    notes = "".join("<div class='notice'>" + escape(note) + "</div>" for note in result.warnings)
+    body = ("<h2>CR " + escape(cr) + "</h2><p>Catalogue: " + str(len(result.rows))
+            + " · CR-verified PDFs: " + str(result.verified) + " · Coverage: "
+            + ("complete relative to catalogue" if result.complete else "partial") + "</p>"
+            + link + notes + "<p>Google Drive: " + escape(result.drive_status) + "</p>"
+            + "<h2>Report inventory</h2><table><tr><th>#</th><th>Test</th><th>Source date</th><th>PDF status</th></tr>"
+            + "".join("<tr><td>" + str(row["index"]) + "</td><td>" + escape(row["title"])
+                      + "</td><td>" + escape(row["date"]) + "</td><td>"
+                      + escape(row["status"].replace("_", " ")) + "</td></tr>" for row in result.rows)
+            + "</table>")
+    return page(body)
+
+@app.get("/download/{token}")
+def download(token: str, _=Depends(require_staff)):
+    with download_lock:
+        stored = downloads.get(token)
+    if not stored or time.monotonic() - stored[0] > 900:
+        raise HTTPException(404, "Download expired; fetch again")
+    result = stored[1]
+    return protect(Response(result.pdf, media_type="application/pdf", headers={
+        "Content-Disposition": 'attachment; filename="NIMS_' + result.cr + '_combined_reports.pdf"'
+    }))
