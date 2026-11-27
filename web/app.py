@@ -208,7 +208,7 @@ class Result:
     @property
     def complete(self):
         return bool(self.rows) and all(
-            row["status"] in ("verified", "duplicate_source") for row in self.rows
+            row["status"] == "verified" for row in self.rows
         )
 
 def retrieve(cr, client):
