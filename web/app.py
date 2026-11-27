@@ -202,11 +202,14 @@ class Result:
     rows: list[dict] = field(default_factory=list)
     verified: int = 0
     pdf: bytes = b""
+    documents: dict[int, bytes] = field(default_factory=dict)
     drive_status: str = "Not configured"
     warnings: list[str] = field(default_factory=list)
     @property
     def complete(self):
-        return bool(self.rows) and self.verified == len(self.rows)
+        return bool(self.rows) and all(
+            row["status"] in ("verified", "duplicate_source") for row in self.rows
+        )
 
 def retrieve(cr, client):
     if not CR.fullmatch(cr):
@@ -223,11 +226,20 @@ def retrieve(cr, client):
     result = Result(cr)
     writer = PdfWriter()
     cached = {}
-    hashes = set()
+    hashes = {}
     pages = 0
     for index, raw in enumerate(rows):
-        row = {"index": index + 1, "title": (first(raw, TITLE_KEYS) or "Investigation report")[:160],
-               "date": first(raw, DATE_KEYS)[:60], "status": "metadata_only"}
+        row = {
+            "index": index + 1,
+            "title": (first(raw, TITLE_KEYS) or "Investigation report")[:160],
+            "date": first(raw, DATE_KEYS)[:60],
+            "reported_date": first(raw, REPORTED_KEYS)[:60],
+            "collection_date": first(raw, COLLECTION_KEYS)[:60],
+            "reqdno": first(raw, REQ_KEYS)[:80],
+            "lab_number": first(raw, LAB_KEYS)[:80],
+            "specimen": first(raw, SPECIMEN_KEYS)[:80],
+            "status": "metadata_only",
+        }
         result.rows.append(row)
         source = report_url(raw)
         if not source:
@@ -248,11 +260,13 @@ def retrieve(cr, client):
         signature = hashlib.sha256(blob).hexdigest()
         if signature in hashes:
             row["status"] = "duplicate_source"
+            row["duplicate_of"] = hashes[signature]
             continue
         if pages + len(pdf.pages) > 1200:
             row["status"] = "size_limit"
             continue
-        hashes.add(signature)
+        hashes[signature] = index + 1
+        result.documents[index + 1] = blob
         pages += len(pdf.pages)
         writer.append(pdf, outline_item=(row["title"] + " " + row["date"])[:130])
         result.verified += 1
@@ -262,12 +276,13 @@ def retrieve(cr, client):
         if out.tell() <= 100_000_000:
             result.pdf = out.getvalue()
         else:
-            result.verified = 0
-            result.warnings.append("Combined PDF exceeds size limit")
+            result.warnings.append("Combined PDF exceeds size limit; verified individual reports remain available")
     if not result.complete:
         result.warnings.append("Partial results: reports without an accessible, independently CR-verified PDF are excluded.")
     if not result.rows:
         result.warnings.append("NIMS returned no catalogue rows; cannot establish report completeness.")
+    if result.rows and not result.documents:
+        result.warnings.append("REST catalogue metadata is not proof that original PDF files were retrieved.")
     return result
 
 CSS = """<style>body{font-family:system-ui,sans-serif;max-width:960px;margin:30px auto;padding:0 16px;color:#1b2533;background:#f7f8fa}main{background:white;border:1px solid #dde2e8;border-radius:12px;padding:24px}h1{font-size:1.5rem}form{display:flex;gap:10px;flex-wrap:wrap;margin:20px 0}input{padding:12px;flex:1;min-width:200px;border:1px solid #bac5d0;border-radius:7px}button,a.download{padding:12px 17px;color:#fff;background:#155bad;border:0;border-radius:7px;text-decoration:none;cursor:pointer}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:9px 4px;border-bottom:1px solid #e6eaf0}small,.muted{color:#5e6875}.notice{background:#fff7e4;padding:11px;border:1px solid #eadab5;border-radius:7px;margin:12px 0}</style>"""
