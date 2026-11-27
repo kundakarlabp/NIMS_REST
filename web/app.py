@@ -239,6 +239,7 @@ def retrieve(cr, client):
             "lab_number": first(raw, LAB_KEYS)[:80],
             "specimen": first(raw, SPECIMEN_KEYS)[:80],
             "status": "metadata_only",
+            "source_event_match": "not_independently_verified",
         }
         result.rows.append(row)
         source = report_url(raw)
@@ -261,11 +262,13 @@ def retrieve(cr, client):
         if signature in hashes:
             row["status"] = "duplicate_source"
             row["duplicate_of"] = hashes[signature]
+            row["patient_identity_evidence"] = "matching_cr_text_in_original_pdf"
             continue
         if pages + len(pdf.pages) > 1200:
             row["status"] = "size_limit"
             continue
         hashes[signature] = index + 1
+        row["patient_identity_evidence"] = "matching_cr_text_in_original_pdf"
         result.documents[index + 1] = blob
         pages += len(pdf.pages)
         writer.append(pdf, outline_item=(row["title"] + " " + row["date"])[:130])
@@ -281,6 +284,8 @@ def retrieve(cr, client):
         result.warnings.append("Partial results: reports without an accessible, independently CR-verified PDF are excluded.")
     if not result.rows:
         result.warnings.append("NIMS returned no catalogue rows; cannot establish report completeness.")
+    if len(rows) == 500:
+        result.warnings.append("Only the first 500 catalogue rows were considered; completeness cannot be established.")
     if result.rows and not result.documents:
         result.warnings.append("REST catalogue metadata is not proof that original PDF files were retrieved.")
     return result
@@ -350,7 +355,7 @@ def home(c: HTTPBasicCredentials | None = Depends(basic)):
     if not patient_access_enabled():
         return page("<div class='notice'>Preview mode: patient lookup, report downloads and Drive upload are disabled until security validation.</div>", allow_fetch=False)
     require_staff(c)
-    return page("<p>Original NIMS PDFs are combined only when the document itself contains a matching CR. Unavailable reports remain visibly listed.</p>")
+    return page("<p>Original PDFs are included only when their text confirms the requested patient CR. A matching CR does not independently prove that the requisition, specimen or report stage is the same. Unavailable reports remain listed.</p>")
 
 @app.post("/fetch")
 def fetch(cr: str = Form(...), __=Depends(require_patient_access), _=Depends(require_staff)):
