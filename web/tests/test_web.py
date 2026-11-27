@@ -229,7 +229,7 @@ def test_original_pdf_download_and_machine_readable_inventory(monkeypatch):
     assert client.get(direct).status_code == 401
     original = client.get(direct, auth=auth)
     assert original.status_code == 200
-    assert original.content == make_pdf()
+    assert original.content == expected.documents[1]
     assert client.get(direct.replace("/report/1", "/report/3"), auth=auth).status_code == 404
     combined = client.get(data["combined_download_path"], auth=auth)
     assert combined.status_code == 200
