@@ -362,43 +362,62 @@ def fetch(cr: str = Form(...), __=Depends(require_patient_access), _=Depends(req
     except (ValueError, PermissionError, httpx.HTTPError) as exc:
         message = "NIMS hospital authentication is required." if isinstance(exc, PermissionError) else str(exc)
         return page("<div class='notice'>" + escape(message) + "</div>")
-    token = ""
+    token = remember(result)
     if result.pdf:
-        token = secrets.token_urlsafe(20)
-        with download_lock:
-            now = time.monotonic()
-            for key, (created, _) in list(downloads.items()):
-                if now - created > 900:
-                    downloads.pop(key, None)
-            while len(downloads) >= 3:
-                downloads.popitem(last=False)
-            downloads[token] = (now, result)
         try:
             from drive import upload_combined_pdf
             result.drive_status = upload_combined_pdf(cr, result.pdf, result.rows)
         except Exception:
             result.drive_status = "Upload failed; download still available"
     link = ("<p><a class='download' href='/download/" + token + "'>Download combined original PDFs</a></p>"
-            if token else "<div class='notice'>No verified original PDF available.</div>")
+            if token and result.pdf else "<div class='notice'>No combined verified original PDF available.</div>")
     notes = "".join("<div class='notice'>" + escape(note) + "</div>" for note in result.warnings)
     body = ("<h2>CR " + escape(cr) + "</h2><p>Catalogue: " + str(len(result.rows))
             + " · CR-verified PDFs: " + str(result.verified) + " · Coverage: "
             + ("complete relative to catalogue" if result.complete else "partial") + "</p>"
             + link + notes + "<p>Google Drive: " + escape(result.drive_status) + "</p>"
-            + "<h2>Report inventory</h2><table><tr><th>#</th><th>Test</th><th>Source date</th><th>PDF status</th></tr>"
+            + "<h2>Report inventory</h2><table><tr><th>#</th><th>Test</th><th>Requisition</th><th>Source date</th><th>PDF status</th><th>PDF</th></tr>"
             + "".join("<tr><td>" + str(row["index"]) + "</td><td>" + escape(row["title"])
-                      + "</td><td>" + escape(row["date"]) + "</td><td>"
-                      + escape(row["status"].replace("_", " ")) + "</td></tr>" for row in result.rows)
+                      + "</td><td>" + escape(row["reqdno"]) + "</td><td>"
+                      + escape(row["date"]) + "</td><td>"
+                      + escape(row["status"].replace("_", " ")) + "</td><td>"
+                      + ("<a href='/download/" + token + "/report/" + str(row.get("duplicate_of", row["index"]))
+                         + "'>Original PDF</a>" if token and row.get("duplicate_of", row["index"]) in result.documents else "—")
+                      + "</td></tr>" for row in result.rows)
             + "</table>")
     return page(body)
 
+@app.post("/api/v1/fetch")
+def fetch_json(cr: str = Form(...), __=Depends(require_patient_access), _=Depends(require_staff)):
+    """Machine-readable inventory for a future authorized ChatGPT integration."""
+    if not CR.fullmatch(cr):
+        raise HTTPException(422, "CR number must have exactly 15 digits")
+    try:
+        with httpx.Client(timeout=httpx.Timeout(30, connect=10), follow_redirects=False) as client:
+            result = retrieve(cr, client)
+    except PermissionError:
+        raise HTTPException(502, "NIMS hospital authentication is required")
+    except (ValueError, httpx.HTTPError):
+        raise HTTPException(502, "NIMS retrieval failed or produced an invalid response")
+    return protect(JSONResponse(public_inventory(result, remember(result))))
+
+
+@app.get("/download/{token}/report/{index}")
+def download_original(token: str, index: int, __=Depends(require_patient_access), _=Depends(require_staff)):
+    result = stored_result(token)
+    data = result.documents.get(index)
+    if not data:
+        raise HTTPException(404, "This report has no verified original PDF")
+    return protect(Response(data, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="NIMS_original_report_{index}.pdf"'
+    }))
+
+
 @app.get("/download/{token}")
 def download(token: str, __=Depends(require_patient_access), _=Depends(require_staff)):
-    with download_lock:
-        stored = downloads.get(token)
-    if not stored or time.monotonic() - stored[0] > 900:
-        raise HTTPException(404, "Download expired; fetch again")
-    result = stored[1]
+    result = stored_result(token)
+    if not result.pdf:
+        raise HTTPException(404, "No combined PDF; download verified original reports individually")
     return protect(Response(result.pdf, media_type="application/pdf", headers={
         "Content-Disposition": 'attachment; filename="NIMS_' + result.cr + '_combined_reports.pdf"'
     }))
