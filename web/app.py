@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, Form, HTTPException
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pypdf import PdfReader, PdfWriter
 
@@ -29,15 +29,20 @@ LIST_URL = "https://nimsts.edu.in/HBIMS/services/restful/invService/reportList"
 PDF_URL = "https://www.nimsts.edu.in/HISInvestigationG5/new_investigation/invDuplicateResultReportPrinting.cnt"
 HOSTS = {"nimsts.edu.in", "www.nimsts.edu.in"}
 CR = re.compile(r"^\d{15}$")
-TOKEN = re.compile(r"^[A-Za-z0-9_.-]{1,200}$")
+TOKEN = re.compile(r"^[A-Za-z0-9._@()+ -]{1,512}$")
 PDF_CR = re.compile(r"\b(?:PAT(?:IENT)?\s*)?CR\s*(?:NO\.?|NUMBER|#)?\s*[:=\-]?\s*(\d{15})\b", re.I)
 TITLE_KEYS = ("reportName", "testname", "testName", "investigationName", "test_name", "investigation", "name")
+REQ_KEYS = ("reqdno", "requisitionNo", "requisition_no", "requestNo", "request_no", "orderNo", "order_no")
+LAB_KEYS = ("labId", "lab_id", "labNo", "lab_no", "studyNo", "study_no", "accessionNo", "accession_no")
+SPECIMEN_KEYS = ("specimen", "sampleType", "sample_type", "sampleName", "sample_name", "source")
+COLLECTION_KEYS = ("collectionDate", "collection_date", "collectedDate", "sampleDate", "dateSent", "sentDate")
+REPORTED_KEYS = ("reportedDate", "reportdate", "reportDate", "resultDate")
 DATE_KEYS = ("reportdate", "reportedDate", "reportDate", "resultDate", "collectionDate", "date")
 CR_KEYS = ("crNo", "cr_no", "crNumber", "patientCrNo", "patCrNo", "patient_cr_no")
 URL_KEYS = ("reportUrl", "report_url", "pdfUrl", "pdf_url", "downloadUrl", "url")
 TOKEN_KEYS = ("fileName", "file_name", "reportToken", "report_token", "pdfFileName", "token")
 
-app = FastAPI(title="NIMS REST Results", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="NIMS Results", docs_url=None, redoc_url=None, openapi_url=None)
 basic = HTTPBasic(auto_error=False)
 downloads = OrderedDict()
 download_lock = threading.Lock()
@@ -117,20 +122,31 @@ def allowed(url, *, document=False):
     except ValueError:
         return False
 
+def safe_token(token):
+    """Opaque NIMS filenames only: never accept a URL, path or query fragment."""
+    return bool(TOKEN.fullmatch(token)) and token == token.strip() and ".." not in token
+
+
 def report_url(row):
     raw = first(row, URL_KEYS)
     if raw:
         candidate = urljoin("https://www.nimsts.edu.in", raw)
         if allowed(candidate, document=True):
-            return candidate
-        if not TOKEN.fullmatch(raw) or ".." in raw:
+            parsed = urlsplit(candidate)
+            name = parse_qs(parsed.query).get("fileName", [""])[0]
+            if safe_token(name):
+                return PDF_URL + "?" + urlencode({"hmode": "PRINTREPORT", "fileName": name})
+            return None
+        # An opaque filename can also arrive under reportUrl; never treat
+        # another URL or path as a filename. Do not invent one from reqdno.
+        if not safe_token(raw):
             return None
         token = raw
     else:
         token = first(row, TOKEN_KEYS)
-    if not TOKEN.fullmatch(token) or ".." in token:
+    if not safe_token(token):
         return None
-    return PDF_URL + "?hmode=PRINTREPORT&fileName=" + token
+    return PDF_URL + "?" + urlencode({"hmode": "PRINTREPORT", "fileName": token})
 
 def get_nims(client, url, size_limit):
     # Block cross-domain redirects BEFORE requests; do not forward cookies.
@@ -186,11 +202,14 @@ class Result:
     rows: list[dict] = field(default_factory=list)
     verified: int = 0
     pdf: bytes = b""
+    documents: dict[int, bytes] = field(default_factory=dict)
     drive_status: str = "Not configured"
     warnings: list[str] = field(default_factory=list)
     @property
     def complete(self):
-        return bool(self.rows) and self.verified == len(self.rows)
+        return bool(self.rows) and all(
+            row["status"] == "verified" for row in self.rows
+        )
 
 def retrieve(cr, client):
     if not CR.fullmatch(cr):
@@ -207,11 +226,21 @@ def retrieve(cr, client):
     result = Result(cr)
     writer = PdfWriter()
     cached = {}
-    hashes = set()
+    hashes = {}
     pages = 0
     for index, raw in enumerate(rows):
-        row = {"index": index + 1, "title": (first(raw, TITLE_KEYS) or "Investigation report")[:160],
-               "date": first(raw, DATE_KEYS)[:60], "status": "metadata_only"}
+        row = {
+            "index": index + 1,
+            "title": (first(raw, TITLE_KEYS) or "Investigation report")[:160],
+            "date": first(raw, DATE_KEYS)[:60],
+            "reported_date": first(raw, REPORTED_KEYS)[:60],
+            "collection_date": first(raw, COLLECTION_KEYS)[:60],
+            "reqdno": first(raw, REQ_KEYS)[:80],
+            "lab_number": first(raw, LAB_KEYS)[:80],
+            "specimen": first(raw, SPECIMEN_KEYS)[:80],
+            "status": "metadata_only",
+            "source_event_match": "not_independently_verified",
+        }
         result.rows.append(row)
         source = report_url(raw)
         if not source:
@@ -232,11 +261,15 @@ def retrieve(cr, client):
         signature = hashlib.sha256(blob).hexdigest()
         if signature in hashes:
             row["status"] = "duplicate_source"
+            row["duplicate_of"] = hashes[signature]
+            row["patient_identity_evidence"] = "matching_cr_text_in_original_pdf"
             continue
         if pages + len(pdf.pages) > 1200:
             row["status"] = "size_limit"
             continue
-        hashes.add(signature)
+        hashes[signature] = index + 1
+        row["patient_identity_evidence"] = "matching_cr_text_in_original_pdf"
+        result.documents[index + 1] = blob
         pages += len(pdf.pages)
         writer.append(pdf, outline_item=(row["title"] + " " + row["date"])[:130])
         result.verified += 1
@@ -246,20 +279,68 @@ def retrieve(cr, client):
         if out.tell() <= 100_000_000:
             result.pdf = out.getvalue()
         else:
-            result.verified = 0
-            result.warnings.append("Combined PDF exceeds size limit")
+            result.warnings.append("Combined PDF exceeds size limit; verified individual reports remain available")
     if not result.complete:
         result.warnings.append("Partial results: reports without an accessible, independently CR-verified PDF are excluded.")
     if not result.rows:
         result.warnings.append("NIMS returned no catalogue rows; cannot establish report completeness.")
+    if len(rows) == 500:
+        result.warnings.append("Only the first 500 catalogue rows were considered; completeness cannot be established.")
+    if result.rows and not result.documents:
+        result.warnings.append("REST catalogue metadata is not proof that original PDF files were retrieved.")
     return result
+
+def remember(result):
+    """Short-lived, process-local authenticated download capability."""
+    if not result.documents:
+        return ""
+    token = secrets.token_urlsafe(24)
+    with download_lock:
+        now = time.monotonic()
+        for key, (created, _) in list(downloads.items()):
+            if now - created > 900:
+                downloads.pop(key, None)
+        while len(downloads) >= 3:
+            downloads.popitem(last=False)
+        downloads[token] = (now, result)
+    return token
+
+
+def stored_result(token):
+    with download_lock:
+        stored = downloads.get(token)
+        if stored and time.monotonic() - stored[0] > 900:
+            downloads.pop(token, None)
+            stored = None
+    if not stored:
+        raise HTTPException(404, "Download expired; fetch again")
+    return stored[1]
+
+
+def public_inventory(result, token=""):
+    """Authenticated inventory only; no HIS cookies, source URLs or filenames."""
+    def view(row):
+        entry = dict(row)
+        source_index = row.get("duplicate_of", row["index"])
+        if token and source_index in result.documents:
+            entry["download_path"] = f"/download/{token}/report/{source_index}"
+        return entry
+    return {
+        "catalogue_rows": len(result.rows),
+        "cr_verified_distinct_pdfs": result.verified,
+        "coverage_complete_relative_to_catalogue": result.complete,
+        "combined_download_path": f"/download/{token}" if result.pdf and token else None,
+        "warnings": result.warnings,
+        "reports": [view(row) for row in result.rows],
+    }
+
 
 CSS = """<style>body{font-family:system-ui,sans-serif;max-width:960px;margin:30px auto;padding:0 16px;color:#1b2533;background:#f7f8fa}main{background:white;border:1px solid #dde2e8;border-radius:12px;padding:24px}h1{font-size:1.5rem}form{display:flex;gap:10px;flex-wrap:wrap;margin:20px 0}input{padding:12px;flex:1;min-width:200px;border:1px solid #bac5d0;border-radius:7px}button,a.download{padding:12px 17px;color:#fff;background:#155bad;border:0;border-radius:7px;text-decoration:none;cursor:pointer}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:9px 4px;border-bottom:1px solid #e6eaf0}small,.muted{color:#5e6875}.notice{background:#fff7e4;padding:11px;border:1px solid #eadab5;border-radius:7px;margin:12px 0}</style>"""
 
 def page(body, *, allow_fetch=True):
     disabled = "" if allow_fetch else " disabled"
     content = ("<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-               "<title>NIMS REST</title>" + CSS + "</head><body><main><h1>NIMS REST Results</h1>"
+               "<title>NIMS Results</title>" + CSS + "</head><body><main><h1>NIMS Results</h1>"
                "<p class='muted'>CR lookup · Original reports · Authorized staff only</p>"
                "<form method='post' action='/fetch'><input name='cr' aria-label='15-digit CR' placeholder='15-digit CR number' pattern='[0-9]{15}' maxlength='15' inputmode='numeric' autocomplete='off' required" + disabled + ">"
                "<button type='submit'" + disabled + ">Fetch all available reports</button></form>" + body + "</main></body></html>")
@@ -274,7 +355,7 @@ def home(c: HTTPBasicCredentials | None = Depends(basic)):
     if not patient_access_enabled():
         return page("<div class='notice'>Preview mode: patient lookup, report downloads and Drive upload are disabled until security validation.</div>", allow_fetch=False)
     require_staff(c)
-    return page("<p>Original NIMS PDFs are combined only when the document itself contains a matching CR. Unavailable reports remain visibly listed.</p>")
+    return page("<p>Original PDFs are included only when their text confirms the requested patient CR. A matching CR does not independently prove that the requisition, specimen or report stage is the same. Unavailable reports remain listed.</p>")
 
 @app.post("/fetch")
 def fetch(cr: str = Form(...), __=Depends(require_patient_access), _=Depends(require_staff)):
@@ -286,43 +367,62 @@ def fetch(cr: str = Form(...), __=Depends(require_patient_access), _=Depends(req
     except (ValueError, PermissionError, httpx.HTTPError) as exc:
         message = "NIMS hospital authentication is required." if isinstance(exc, PermissionError) else str(exc)
         return page("<div class='notice'>" + escape(message) + "</div>")
-    token = ""
+    token = remember(result)
     if result.pdf:
-        token = secrets.token_urlsafe(20)
-        with download_lock:
-            now = time.monotonic()
-            for key, (created, _) in list(downloads.items()):
-                if now - created > 900:
-                    downloads.pop(key, None)
-            while len(downloads) >= 3:
-                downloads.popitem(last=False)
-            downloads[token] = (now, result)
         try:
             from drive import upload_combined_pdf
             result.drive_status = upload_combined_pdf(cr, result.pdf, result.rows)
         except Exception:
             result.drive_status = "Upload failed; download still available"
     link = ("<p><a class='download' href='/download/" + token + "'>Download combined original PDFs</a></p>"
-            if token else "<div class='notice'>No verified original PDF available.</div>")
+            if token and result.pdf else "<div class='notice'>No combined verified original PDF available.</div>")
     notes = "".join("<div class='notice'>" + escape(note) + "</div>" for note in result.warnings)
     body = ("<h2>CR " + escape(cr) + "</h2><p>Catalogue: " + str(len(result.rows))
             + " · CR-verified PDFs: " + str(result.verified) + " · Coverage: "
             + ("complete relative to catalogue" if result.complete else "partial") + "</p>"
             + link + notes + "<p>Google Drive: " + escape(result.drive_status) + "</p>"
-            + "<h2>Report inventory</h2><table><tr><th>#</th><th>Test</th><th>Source date</th><th>PDF status</th></tr>"
+            + "<h2>Report inventory</h2><table><tr><th>#</th><th>Test</th><th>Requisition</th><th>Source date</th><th>PDF status</th><th>PDF</th></tr>"
             + "".join("<tr><td>" + str(row["index"]) + "</td><td>" + escape(row["title"])
-                      + "</td><td>" + escape(row["date"]) + "</td><td>"
-                      + escape(row["status"].replace("_", " ")) + "</td></tr>" for row in result.rows)
+                      + "</td><td>" + escape(row["reqdno"]) + "</td><td>"
+                      + escape(row["date"]) + "</td><td>"
+                      + escape(row["status"].replace("_", " ")) + "</td><td>"
+                      + ("<a href='/download/" + token + "/report/" + str(row.get("duplicate_of", row["index"]))
+                         + "'>Original PDF</a>" if token and row.get("duplicate_of", row["index"]) in result.documents else "—")
+                      + "</td></tr>" for row in result.rows)
             + "</table>")
     return page(body)
 
+@app.post("/api/v1/fetch")
+def fetch_json(cr: str = Form(...), __=Depends(require_patient_access), _=Depends(require_staff)):
+    """Machine-readable inventory for a future authorized ChatGPT integration."""
+    if not CR.fullmatch(cr):
+        raise HTTPException(422, "CR number must have exactly 15 digits")
+    try:
+        with httpx.Client(timeout=httpx.Timeout(30, connect=10), follow_redirects=False) as client:
+            result = retrieve(cr, client)
+    except PermissionError:
+        raise HTTPException(502, "NIMS hospital authentication is required")
+    except (ValueError, httpx.HTTPError):
+        raise HTTPException(502, "NIMS retrieval failed or produced an invalid response")
+    return protect(JSONResponse(public_inventory(result, remember(result))))
+
+
+@app.get("/download/{token}/report/{index}")
+def download_original(token: str, index: int, __=Depends(require_patient_access), _=Depends(require_staff)):
+    result = stored_result(token)
+    data = result.documents.get(index)
+    if not data:
+        raise HTTPException(404, "This report has no verified original PDF")
+    return protect(Response(data, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="NIMS_original_report_{index}.pdf"'
+    }))
+
+
 @app.get("/download/{token}")
 def download(token: str, __=Depends(require_patient_access), _=Depends(require_staff)):
-    with download_lock:
-        stored = downloads.get(token)
-    if not stored or time.monotonic() - stored[0] > 900:
-        raise HTTPException(404, "Download expired; fetch again")
-    result = stored[1]
+    result = stored_result(token)
+    if not result.pdf:
+        raise HTTPException(404, "No combined PDF; download verified original reports individually")
     return protect(Response(result.pdf, media_type="application/pdf", headers={
         "Content-Disposition": 'attachment; filename="NIMS_' + result.cr + '_combined_reports.pdf"'
     }))

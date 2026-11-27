@@ -125,8 +125,8 @@ def test_fetch_and_authenticated_pdf_download(monkeypatch):
     monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
     monkeypatch.delenv("NIMS_DRIVE_PARENT_FOLDER_ID", raising=False)
     monkeypatch.setattr(nims, "retrieve", lambda cr, client: nims.Result(
-        cr=cr, rows=[{"index": 1, "title": "CBC", "date": "2026-11-10", "status": "verified"}],
-        verified=1, pdf=make_pdf()
+        cr=cr, rows=[{"index": 1, "title": "CBC", "date": "2026-11-10", "reqdno": "REQ-1", "status": "verified"}],
+        verified=1, pdf=make_pdf(), documents={1: make_pdf()}
     ))
     client = TestClient(nims.app)
     auth = ("clinician", "synthetic-long-password")
@@ -166,3 +166,93 @@ def test_preview_mode_is_default_off(monkeypatch):
     assert nims.patient_access_enabled() is False
     monkeypatch.setenv("NIMS_PATIENT_ACCESS_ENABLED", "TRUE")
     assert nims.patient_access_enabled() is True
+
+
+def test_mapping_preserves_requisition_and_distinct_source_dates():
+    records = [{
+        "TESTNAME": "Blood Culture", "REQDNO": "R-55",
+        "reportdate": "2026-11-14", "collectionDate": "2026-11-12",
+        "labNo": "LAB-19", "specimen": "Blood",
+    }]
+    with client_for(records) as client:
+        result = nims.retrieve(CR, client)
+    row = result.rows[0]
+    assert row["reqdno"] == "R-55"
+    assert row["lab_number"] == "LAB-19"
+    assert row["reported_date"] == "2026-11-14"
+    assert row["collection_date"] == "2026-11-12"
+    assert row["specimen"] == "Blood"
+    assert row["status"] == "metadata_only"
+    assert result.verified == 0
+    assert not result.complete
+
+
+def test_url_encoding_of_opaque_report_filenames_and_no_invention():
+    from urllib.parse import parse_qs, urlsplit
+    url = nims.report_url({"fileName": "report 1+2.pdf"})
+    assert parse_qs(urlsplit(url).query)["fileName"] == ["report 1+2.pdf"]
+    assert nims.report_url({"reqdno": "REQ-9"}) is None
+    assert nims.report_url({"fileName": "report/one.pdf"}) is None
+    assert nims.report_url({"fileName": "report%2Fone.pdf"}) is None
+    assert nims.report_url({"reportUrl": "https://evil.invalid/abc.pdf"}) is None
+
+
+def test_original_pdf_download_and_machine_readable_inventory(monkeypatch):
+    monkeypatch.setenv("NIMS_PATIENT_ACCESS_ENABLED", "true")
+    monkeypatch.setenv("NIMS_WEB_USERNAME", "clinician")
+    monkeypatch.setenv("NIMS_WEB_PASSWORD", "synthetic-long-password")
+    with client_for([
+        {"testname": "CBC", "reqdno": "REQ-101", "fileName": "cbc.pdf"},
+        {"testname": "CBC duplicate", "reqdno": "REQ-102", "fileName": "cbc.pdf"},
+        {"testname": "Fungal smear", "reqdno": "REQ-103"},
+    ], {"cbc.pdf": make_pdf()}) as mock_client:
+        expected = nims.retrieve(CR, mock_client)
+    assert expected.rows[1]["duplicate_of"] == 1
+    assert expected.verified == 1
+    assert not expected.complete
+    monkeypatch.setattr(nims, "retrieve", lambda cr, client: expected)
+    client = TestClient(nims.app)
+    auth = ("clinician", "synthetic-long-password")
+    response = client.post("/api/v1/fetch", data={"cr": CR}, auth=auth)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["catalogue_rows"] == 3
+    assert data["cr_verified_distinct_pdfs"] == 1
+    assert not data["coverage_complete_relative_to_catalogue"]
+    assert data["reports"][0]["reqdno"] == "REQ-101"
+    assert data["reports"][1]["download_path"] == data["reports"][0]["download_path"]
+    assert "download_path" not in data["reports"][2]
+    assert CR not in response.text
+    assert "fileName" not in response.text
+    assert "no-store" in response.headers["cache-control"]
+    direct = data["reports"][0]["download_path"]
+    assert client.get(direct).status_code == 401
+    original = client.get(direct, auth=auth)
+    assert original.status_code == 200
+    assert original.content == expected.documents[1]
+    assert client.get(direct.replace("/report/1", "/report/3"), auth=auth).status_code == 404
+    combined = client.get(data["combined_download_path"], auth=auth)
+    assert combined.status_code == 200
+    assert len(PdfReader(io.BytesIO(combined.content)).pages) == 1
+
+
+def test_preview_blocks_json_and_individual_pdf_download(monkeypatch):
+    monkeypatch.setenv("NIMS_PATIENT_ACCESS_ENABLED", "false")
+    client = TestClient(nims.app)
+    assert client.post("/api/v1/fetch", data={"cr": CR}).status_code == 503
+    assert client.get("/download/opaque/report/1").status_code == 503
+
+
+def test_pdf_token_expires(monkeypatch):
+    result = nims.Result(
+        cr=CR,
+        rows=[{"index": 1, "title": "CBC", "date": "2026-11-10", "status": "verified"}],
+        verified=1,
+        documents={1: make_pdf()},
+    )
+    token = nims.remember(result)
+    original = nims.downloads[token]
+    monkeypatch.setattr(nims.time, "monotonic", lambda: original[0] + 901)
+    with pytest.raises(nims.HTTPException) as exc:
+        nims.stored_result(token)
+    assert exc.value.status_code == 404
