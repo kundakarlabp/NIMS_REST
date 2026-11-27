@@ -335,7 +335,7 @@ CSS = """<style>body{font-family:system-ui,sans-serif;max-width:960px;margin:30p
 def page(body, *, allow_fetch=True):
     disabled = "" if allow_fetch else " disabled"
     content = ("<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-               "<title>NIMS REST</title>" + CSS + "</head><body><main><h1>NIMS REST Results</h1>"
+               "<title>NIMS Results</title>" + CSS + "</head><body><main><h1>NIMS Results</h1>"
                "<p class='muted'>CR lookup · Original reports · Authorized staff only</p>"
                "<form method='post' action='/fetch'><input name='cr' aria-label='15-digit CR' placeholder='15-digit CR number' pattern='[0-9]{15}' maxlength='15' inputmode='numeric' autocomplete='off' required" + disabled + ">"
                "<button type='submit'" + disabled + ">Fetch all available reports</button></form>" + body + "</main></body></html>")
