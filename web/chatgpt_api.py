@@ -80,6 +80,8 @@ def source_pages(pdf_bytes: bytes, budget: int) -> tuple[list[dict], int, bool]:
                 truncated = True
                 break
             raw = page.extract_text() or ""
+            if not raw.strip():
+                truncated = True  # Scanned/empty page; text export is incomplete.
             allotted = min(MAX_PAGE_CHARS, budget)
             text = raw[:allotted]
             truncated = truncated or len(raw) > allotted
