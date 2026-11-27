@@ -285,6 +285,51 @@ def retrieve(cr, client):
         result.warnings.append("REST catalogue metadata is not proof that original PDF files were retrieved.")
     return result
 
+def remember(result):
+    """Short-lived, process-local authenticated download capability."""
+    if not result.documents:
+        return ""
+    token = secrets.token_urlsafe(24)
+    with download_lock:
+        now = time.monotonic()
+        for key, (created, _) in list(downloads.items()):
+            if now - created > 900:
+                downloads.pop(key, None)
+        while len(downloads) >= 3:
+            downloads.popitem(last=False)
+        downloads[token] = (now, result)
+    return token
+
+
+def stored_result(token):
+    with download_lock:
+        stored = downloads.get(token)
+        if stored and time.monotonic() - stored[0] > 900:
+            downloads.pop(token, None)
+            stored = None
+    if not stored:
+        raise HTTPException(404, "Download expired; fetch again")
+    return stored[1]
+
+
+def public_inventory(result, token=""):
+    """Authenticated inventory only; no HIS cookies, source URLs or filenames."""
+    def view(row):
+        entry = dict(row)
+        source_index = row.get("duplicate_of", row["index"])
+        if token and source_index in result.documents:
+            entry["download_path"] = f"/download/{token}/report/{source_index}"
+        return entry
+    return {
+        "catalogue_rows": len(result.rows),
+        "cr_verified_distinct_pdfs": result.verified,
+        "coverage_complete_relative_to_catalogue": result.complete,
+        "combined_download_path": f"/download/{token}" if result.pdf and token else None,
+        "warnings": result.warnings,
+        "reports": [view(row) for row in result.rows],
+    }
+
+
 CSS = """<style>body{font-family:system-ui,sans-serif;max-width:960px;margin:30px auto;padding:0 16px;color:#1b2533;background:#f7f8fa}main{background:white;border:1px solid #dde2e8;border-radius:12px;padding:24px}h1{font-size:1.5rem}form{display:flex;gap:10px;flex-wrap:wrap;margin:20px 0}input{padding:12px;flex:1;min-width:200px;border:1px solid #bac5d0;border-radius:7px}button,a.download{padding:12px 17px;color:#fff;background:#155bad;border:0;border-radius:7px;text-decoration:none;cursor:pointer}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:9px 4px;border-bottom:1px solid #e6eaf0}small,.muted{color:#5e6875}.notice{background:#fff7e4;padding:11px;border:1px solid #eadab5;border-radius:7px;margin:12px 0}</style>"""
 
 def page(body, *, allow_fetch=True):
