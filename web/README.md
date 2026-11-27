@@ -1,6 +1,6 @@
 # NIMS REST web app
 
-An **independent**, CR-first web interface in the NIMS_REST repository. It does not import, launch or connect to NIMS-Chrome. The Android app under app/ is unchanged.
+An **independent**, CR-first web interface branded **NIMS Results** in the NIMS_REST repository. It does not import, launch or connect to NIMS-Chrome. The Android app under app/ is unchanged.
 
 ## Features
 
@@ -24,6 +24,35 @@ uvicorn app:app --app-dir web --host 127.0.0.1 --port 8000
 ```
 
 Visit http://127.0.0.1:8000/ only for local testing. For network deployment, use HTTPS, institution-approved hosting and access controls. Browser Basic Auth keeps the NIMS REST website simple without repeatedly signing into the web app, but is not a substitute for appropriate institutional authorization. No endpoint serving clinical data is public.
+
+## Download and JSON API contracts
+
+After staff authentication and explicit NIMS_PATIENT_ACCESS_ENABLED=true:
+
+- POST /fetch: CR form -> original report inventory and available download links.
+- POST /api/v1/fetch: CR form -> authenticated machine-readable report inventory.
+- GET /download/{token}/report/{index}: individual CR-verified original PDF.
+- GET /download/{token}: combined distinct, CR-verified original PDFs.
+
+The JSON response carries catalogue_rows, cr_verified_distinct_pdfs,
+coverage_complete_relative_to_catalogue, warnings, and per-report metadata,
+status and short-lived relative download paths. It excludes NIMS source URLs,
+original opaque PDF tokens, cookies and clinical-value interpretations.
+Download capabilities expire after 15 minutes and require staff authentication.
+
+Requisition number (reqdno), laboratory number, specimen, collection date
+and report date remain independent when NIMS provides them. An absent PDF
+token is never inferred from reqdno, title or date. A matching patient CR in
+PDF text is **not** proof that requisition, specimen or report stage matches;
+source_event_match therefore remains not_independently_verified. Scanned,
+unreadable, missing and inaccessible PDFs remain explicitly unresolved.
+The up-to-500-row catalogue is not evidence of complete HIS coverage.
+
+The JSON endpoint is a future ChatGPT integration contract, not an already
+connected ChatGPT tool. Synthetic tests do not verify real NIMS report access.
+Basic Auth alone is not sufficient for approved production use of identifiable
+patient data: institution-approved hosting, stronger access controls, audit
+and retention safeguards are required before enabling patient access.
 
 ## Optional Google Drive
 
