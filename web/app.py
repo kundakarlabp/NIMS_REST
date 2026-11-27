@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, Form, HTTPException
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pypdf import PdfReader, PdfWriter
 
@@ -29,15 +29,20 @@ LIST_URL = "https://nimsts.edu.in/HBIMS/services/restful/invService/reportList"
 PDF_URL = "https://www.nimsts.edu.in/HISInvestigationG5/new_investigation/invDuplicateResultReportPrinting.cnt"
 HOSTS = {"nimsts.edu.in", "www.nimsts.edu.in"}
 CR = re.compile(r"^\d{15}$")
-TOKEN = re.compile(r"^[A-Za-z0-9_.-]{1,200}$")
+TOKEN = re.compile(r"^[A-Za-z0-9._@()+ -]{1,512}$")
 PDF_CR = re.compile(r"\b(?:PAT(?:IENT)?\s*)?CR\s*(?:NO\.?|NUMBER|#)?\s*[:=\-]?\s*(\d{15})\b", re.I)
 TITLE_KEYS = ("reportName", "testname", "testName", "investigationName", "test_name", "investigation", "name")
+REQ_KEYS = ("reqdno", "requisitionNo", "requisition_no", "requestNo", "request_no", "orderNo", "order_no")
+LAB_KEYS = ("labId", "lab_id", "labNo", "lab_no", "studyNo", "study_no", "accessionNo", "accession_no")
+SPECIMEN_KEYS = ("specimen", "sampleType", "sample_type", "sampleName", "sample_name", "source")
+COLLECTION_KEYS = ("collectionDate", "collection_date", "collectedDate", "sampleDate", "dateSent", "sentDate")
+REPORTED_KEYS = ("reportedDate", "reportdate", "reportDate", "resultDate")
 DATE_KEYS = ("reportdate", "reportedDate", "reportDate", "resultDate", "collectionDate", "date")
 CR_KEYS = ("crNo", "cr_no", "crNumber", "patientCrNo", "patCrNo", "patient_cr_no")
 URL_KEYS = ("reportUrl", "report_url", "pdfUrl", "pdf_url", "downloadUrl", "url")
 TOKEN_KEYS = ("fileName", "file_name", "reportToken", "report_token", "pdfFileName", "token")
 
-app = FastAPI(title="NIMS REST Results", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="NIMS Results", docs_url=None, redoc_url=None, openapi_url=None)
 basic = HTTPBasic(auto_error=False)
 downloads = OrderedDict()
 download_lock = threading.Lock()
@@ -117,20 +122,31 @@ def allowed(url, *, document=False):
     except ValueError:
         return False
 
+def safe_token(token):
+    """Opaque NIMS filenames only: never accept a URL, path or query fragment."""
+    return bool(TOKEN.fullmatch(token)) and token == token.strip() and ".." not in token
+
+
 def report_url(row):
     raw = first(row, URL_KEYS)
     if raw:
         candidate = urljoin("https://www.nimsts.edu.in", raw)
         if allowed(candidate, document=True):
-            return candidate
-        if not TOKEN.fullmatch(raw) or ".." in raw:
+            parsed = urlsplit(candidate)
+            name = parse_qs(parsed.query).get("fileName", [""])[0]
+            if safe_token(name):
+                return PDF_URL + "?" + urlencode({"hmode": "PRINTREPORT", "fileName": name})
+            return None
+        # An opaque filename can also arrive under reportUrl; never treat
+        # another URL or path as a filename. Do not invent one from reqdno.
+        if not safe_token(raw):
             return None
         token = raw
     else:
         token = first(row, TOKEN_KEYS)
-    if not TOKEN.fullmatch(token) or ".." in token:
+    if not safe_token(token):
         return None
-    return PDF_URL + "?hmode=PRINTREPORT&fileName=" + token
+    return PDF_URL + "?" + urlencode({"hmode": "PRINTREPORT", "fileName": token})
 
 def get_nims(client, url, size_limit):
     # Block cross-domain redirects BEFORE requests; do not forward cookies.
