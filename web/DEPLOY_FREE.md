@@ -12,6 +12,20 @@ This is a **standalone NIMS_REST web app**. It does not connect to NIMS-Chrome, 
 
 The backend uses a default-off switch: if `NIMS_PATIENT_ACCESS_ENABLED` is absent or anything other than `true`, clinical retrieval and downloads are disabled. It cannot upload to Drive in preview mode because Drive upload runs only after an allowed fetch.
 
+## Private-repository connection requirement
+
+Render Free can deploy this Python service without additional hosting charges,
+but Render must first have access to the private GitHub repository
+kundakarlabp/NIMS_REST. On 27 November 2026 the connector reported the
+private repository URL as unfetchable, and no Render service was created.
+Grant the existing Render GitHub integration access to this specific private
+repository in Render account settings (do not make the repository public).
+Then deploy main with patient access OFF. The initial health and preview
+checks below are the acceptance gate, not proof of NIMS clinical retrieval.
+
+The OCI CMV trial service is unrelated: do not reuse its clinical credentials,
+database or allocation/backup infrastructure for this downloader.
+
 ## Do not enable patient data yet
 
 Before changing the flag, verify institutional permission, data residency, authentication and network egress. The Render Free environment is a prototype only; it sleeps when idle, has limited memory and ephemeral storage. A hospital-authorized NIMS service/API access path is required to retrieve protected original PDFs; the app never bypasses the NIMS login or CAPTCHA.
