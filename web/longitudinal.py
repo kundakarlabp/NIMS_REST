@@ -17,8 +17,9 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from source_mapping import normalize_custom_sheet, normalize_report_catalogue
 
-app = FastAPI(title="NIMS Results longitudinal", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="NIMS Results", docs_url=None, redoc_url=None, openapi_url=None)
 CR_PATTERN = re.compile(r"[0-9]{15}")
 DEMO_CR = "000000000000000"
 
@@ -55,6 +56,8 @@ class Bundle(BaseModel):
     cr: str = Field(pattern=r"^[0-9]{15}$")
     complete: bool
     reports: list[Report] = Field(max_length=2000)
+    custom_sheet_capture: dict | None = None
+    report_list_capture: list[dict] | None = Field(default=None, max_length=10000)
 
 
 def now():
@@ -111,6 +114,8 @@ def connect():
     CREATE TABLE IF NOT EXISTS syncs(
       id INTEGER PRIMARY KEY, cr TEXT NOT NULL, synced_at TEXT NOT NULL,
       complete INTEGER NOT NULL, received INTEGER NOT NULL, added INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS source_captures(
+      sync_id INTEGER PRIMARY KEY REFERENCES syncs(id), mapped TEXT NOT NULL);
     """)
     return db
 
@@ -157,6 +162,16 @@ def fetch_bundle(cr):
 def sync(cr, bundle):
     if bundle.cr != cr:
         raise HTTPException(502, "Source patient identity mismatch")
+    # Captures are separate source evidence, never transformed into invented
+    # report IDs, revisions or collection/report dates.
+    captures = {}
+    try:
+        if bundle.custom_sheet_capture is not None:
+            captures["custom_sheet"] = normalize_custom_sheet(bundle.custom_sheet_capture, cr)
+        if bundle.report_list_capture is not None:
+            captures["report_catalogue"] = normalize_report_catalogue(bundle.report_list_capture, cr)
+    except ValueError:
+        raise HTTPException(502, "Source capture invalid or identity unverified; refresh rolled back") from None
     seen = set()
     for report in bundle.reports:
         key = (report.source_id, report.revision)
@@ -183,8 +198,11 @@ def sync(cr, bundle):
                            (cr, report.source_id, report.revision, content, digest,
                             report.reported_at.astimezone(timezone.utc).isoformat()))
                 added += 1
-            db.execute("INSERT INTO syncs(cr,synced_at,complete,received,added) VALUES(?,?,?,?,?)",
+            receipt = db.execute("INSERT INTO syncs(cr,synced_at,complete,received,added) VALUES(?,?,?,?,?)",
                        (cr, now(), int(bundle.complete), len(bundle.reports), added))
+            if captures:
+                db.execute("INSERT INTO source_captures(sync_id,mapped) VALUES(?,?)",
+                           (receipt.lastrowid, json.dumps(captures, ensure_ascii=False)))
     finally:
         db.close()
     return added
@@ -197,15 +215,17 @@ def snapshot(cr):
             SELECT r.content FROM revisions r WHERE r.cr=? AND r.revision=(
             SELECT MAX(x.revision) FROM revisions x WHERE x.cr=r.cr AND x.source_id=r.source_id)
             ORDER BY r.reported_at DESC,r.source_id""", (cr,)).fetchall()
-        last = db.execute("SELECT synced_at,complete,received,added FROM syncs WHERE cr=? ORDER BY id DESC LIMIT 1",
+        last = db.execute("SELECT synced_at,complete,received,added,id FROM syncs WHERE cr=? ORDER BY id DESC LIMIT 1",
                           (cr,)).fetchone()
         count = db.execute("SELECT COUNT(*) FROM revisions WHERE cr=?", (cr,)).fetchone()[0]
+        capture = db.execute("SELECT mapped FROM source_captures WHERE sync_id=?", (last[4],)).fetchone() if last else None
     finally:
         db.close()
     return {"mode": mode(), "cr": cr, "last_successful_sync": last[0] if last else None,
             "latest_source_complete": bool(last[1]) if last else None,
             "latest_received": last[2] if last else 0, "latest_added": last[3] if last else 0,
             "retained_revisions": count, "reports": [json.loads(r[0]) for r in rows],
+            "latest_source_captures": json.loads(capture[0]) if capture else {},
             "warning": "Source coverage is not independently verified; omitted reports are retained."}
 
 
