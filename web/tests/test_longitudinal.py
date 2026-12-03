@@ -82,3 +82,58 @@ def test_no_store_and_validation(client):
     response = client.post("/api/results/read", json={"cr": "invalid"})
     assert response.status_code == 422
     assert response.headers["cache-control"] == "private, no-store"
+
+
+def test_source_capture_round_trip_keeps_metadata_and_values_separate(client, monkeypatch):
+    cr = service.DEMO_CR
+    capture = {
+        "crNo": cr, "status": "1",
+        "groups": [{"testName": "Blood culture", "rows": [
+            {"parameterName": "Result", "valuesByDate": {
+                "01-Dec-2026": "Synthetic growth\nS: meropenem\nR: ceftriaxone"}}
+        ]}]
+    }
+    bundle = service.Bundle(
+        cr=cr, complete=False, reports=[], custom_sheet_capture=capture,
+        report_list_capture=[{"testname": "Blood culture", "reqdno": "REQ-1",
+                              "reportdate": "2026-12-01"}],
+    )
+    monkeypatch.setattr(service, "fetch_bundle", lambda _cr: bundle)
+    response = client.post("/api/results/refresh", json={"cr": cr})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["reports"] == []
+    evidence = result["latest_source_captures"]
+    observation = evidence["custom_sheet"]["observations"][0]
+    assert observation["source_date"] == "2026-12-01"
+    assert observation["date_semantics"] == "custom_sheet_source_date"
+    assert "R: ceftriaxone" in observation["value"]
+    catalogue = evidence["report_catalogue"]["reports"][0]
+    assert catalogue["requisition_number"] == "REQ-1"
+    assert catalogue["lab_number"] == ""
+    assert not catalogue["source_cr_confirmed"]
+    assert catalogue["status"] == "catalogue_only"
+    assert client.post("/api/results/read", json={"cr": cr}).json()["latest_source_captures"] == evidence
+
+
+def test_invalid_capture_does_not_commit_new_sync(client, monkeypatch):
+    cr = service.DEMO_CR
+    initial = client.post("/api/results/refresh", json={"cr": cr}).json()
+    bundle = service.fetch_bundle(cr).model_copy(update={
+        "custom_sheet_capture": {"crNo": "1" * 15, "groups": []}
+    })
+    monkeypatch.setattr(service, "fetch_bundle", lambda _cr: bundle)
+    assert client.post("/api/results/refresh", json={"cr": cr}).status_code == 502
+    assert client.post("/api/results/read", json={"cr": cr}).json() == initial
+
+
+def test_latest_capture_not_silently_carried_forward(client, monkeypatch):
+    cr = service.DEMO_CR
+    bundle = service.fetch_bundle(cr)
+    with_capture = bundle.model_copy(update={
+        "report_list_capture": [{"testname": "CBC", "reqdno": "SYNTHETIC"}]
+    })
+    monkeypatch.setattr(service, "fetch_bundle", lambda _cr: with_capture)
+    assert client.post("/api/results/refresh", json={"cr": cr}).json()["latest_source_captures"]
+    monkeypatch.setattr(service, "fetch_bundle", lambda _cr: bundle)
+    assert client.post("/api/results/refresh", json={"cr": cr}).json()["latest_source_captures"] == {}
