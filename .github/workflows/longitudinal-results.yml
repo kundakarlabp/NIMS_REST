@@ -1,0 +1,22 @@
+name: Longitudinal results synthetic validation
+on:
+  push:
+    branches: [results-longitudinal-mcp]
+  pull_request:
+    paths:
+      - 'web/**'
+      - '.github/workflows/longitudinal-results.yml'
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r web/requirements-results.txt
+      - run: python -m pytest -q web/tests/test_longitudinal.py web/tests/test_source_mapping.py
+      - run: PYTHONPATH=web python -c "import results_mcp"
