@@ -6,7 +6,7 @@ The existing Android app and web/app.py remain unchanged. This branch adds a sep
 
 ```sh
 python -m pip install -r web/requirements-results.txt
-python -m pytest -q web/tests/test_longitudinal.py
+python -m pytest -q web/tests/test_longitudinal.py web/tests/test_source_mapping.py
 NIMS_RESULTS_MODE=demo uvicorn longitudinal:app --app-dir web --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
@@ -30,3 +30,9 @@ Obtain an authorized NIMS service/export integration supporting server-side acce
 Environment variables in approved mode: NIMS_RESULTS_MODE=approved, NIMS_RESULTS_ACCESS_TOKEN, NIMS_RESULTS_ALLOWED_CRS, NIMS_RESULTS_DB, NIMS_RESULTS_DASHBOARD_ORIGIN, NIMS_APPROVED_EXPORT_URL, NIMS_APPROVED_EXPORT_HOST, NIMS_APPROVED_EXPORT_TOKEN. Never commit their real values.
 
 MCP tool refresh_patient_results updates the same database used by the dashboard. get_stored_patient_results returns the most recent stored revisions and last successful sync. There is no scheduled polling or clinical interpretation; the current design refreshes on request.
+
+## Source mapping from the existing NIMS Results repository
+
+The independent pure mapper in `source_mapping.py` follows the documented NIMS-Chrome Custom Sheet capture contract (`groups`, `rows`, `valuesByDate`) and observed reportList catalogue fields. It does not access the hospital network, use session cookies, or derive a PDF URL from a requisition number. An approved export may optionally supply `custom_sheet_capture` (CR-confirmed object) and `report_list_capture` (array). The service validates these alongside the approved Bundle, records mapped evidence atomically with its sync receipt, and exposes `latest_source_captures` separately from normalized versioned reports. Missing capture data is not silently carried into the latest response. An explicit mismatch rejects the entire refresh. Unknown or missing date semantics, specimen IDs and document links are not guessed. A catalogue row without its own CR remains unconfirmed metadata. Source text, flags, zero values and repeated culture entries remain distinct.
+
+This is a mapping contract for an institution-approved adapter, not evidence that a login-free NIMS source exists. Raw capture data must originate from a permitted integration. The original-PDF downloader in `web/app.py` is unchanged. It can only retrieve documents with accessible source references and independently verified patient identity. No inferred PDF links or clinical value claims are made.
