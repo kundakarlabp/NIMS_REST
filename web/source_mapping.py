@@ -8,7 +8,7 @@ from datetime import datetime
 import re
 
 CR = re.compile(r"^[0-9]{15}$")
-CR_KEYS = ("crno", "cr_no", "crnumber", "patientcrno", "patcrno", "patient_cr_no")
+CR_KEYS = ("crno", "cr_no", "crnumber", "cr_number", "patientcrno", "patcrno", "patient_cr_no", "pat_cr_no")
 
 
 def field(record, *keys):
@@ -66,12 +66,14 @@ def normalize_custom_sheet(payload, cr):
     for gi, group in enumerate(groups):
         if not isinstance(group, dict) or not isinstance(group.get("rows"), list):
             raise ValueError("Invalid Custom Sheet group")
+        identity(group, cr, required=False)
         test = field(group, "testName")
         if not test:
             raise ValueError("Missing test name")
         for ri, row in enumerate(group["rows"]):
             if not isinstance(row, dict) or not isinstance(row.get("valuesByDate"), dict):
                 raise ValueError("Invalid Custom Sheet row")
+            identity(row, cr, required=False)
             parameter = field(row, "parameterName")
             if not parameter:
                 raise ValueError("Missing parameter name")
@@ -116,18 +118,18 @@ def normalize_report_catalogue(rows, cr):
         if not isinstance(row, dict):
             raise ValueError("Invalid catalogue row")
         confirmed = identity(row, cr, required=False)
-        title = field(row, "testname", "reportname", "investigationname")
+        title = field(row, "testname", "test_name", "reportname", "report_name", "investigationname", "investigation_name")
         if not title:
             raise ValueError("Missing catalogue test name")
         inventory.append({
             "source": "reportList", "row_index": index, "title": title,
-            "requisition_number": field(row, "reqdno", "requisitionNo"),
+            "requisition_number": field(row, "reqdno", "requisitionNo", "requisition_no", "reqNo"),
             "reported_date_raw": field(row, "reportdate", "reportedDate"),
             "collection_date_raw": field(row, "collectionDate", "collectedDate"),
-            "lab_number": field(row, "labNo", "labNumber", "accessionNo"),
+            "lab_number": field(row, "labNo", "lab_no", "labNumber", "lab_number", "labId", "lab_id", "accessionNo", "accession_no"),
             "specimen": field(row, "specimen", "sampleType"),
             "source_cr_confirmed": confirmed,
-            "pdf_reference_present": bool(field(row, "reportUrl", "pdfUrl", "fileName", "reportToken")),
+            "pdf_reference_present": bool(field(row, "reportUrl", "report_url", "pdfUrl", "pdf_url", "fileName", "file_name", "reportToken", "report_token")),
             "status": "catalogue_only",
             "source_event_match": "not_independently_verified",
         })
