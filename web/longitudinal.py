@@ -95,8 +95,11 @@ def connect():
     # Deploy on a private encrypted volume. Do not use a shared public directory.
     target = Path(path)
     if not target.exists():
-        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
+        try:
+            fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+        except FileExistsError:
+            pass
     db = sqlite3.connect(path, timeout=15)
     db.execute("PRAGMA foreign_keys=ON")
     db.execute("PRAGMA busy_timeout=15000")
@@ -218,7 +221,7 @@ async def private_headers(request, call_next):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "mode": mode(), "live_source_verified": False}
+    return {"status": "ok", "mode": mode(), "live_source_validation": "not established by this health check"}
 
 
 @app.post("/api/results/refresh")
