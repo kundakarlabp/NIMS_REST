@@ -349,7 +349,8 @@ def load_report_inventory(cr, client):
 
 
 def retrieve(cr, client):
-    rows, _, _ = load_report_inventory(cr, client)
+    # Preserve the legacy bulk workflow and its existing data scope.
+    rows, _ = load_catalogue(cr, client)
     result = Result(cr)
     writer = PdfWriter()
     cached = {}
