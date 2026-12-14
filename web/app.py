@@ -1,6 +1,6 @@
 """Independent, staff-protected CR-number NIMS REST web viewer.
 
-Uses only reportList and original report URLs NIMS makes accessible; never
+Uses reportList and optional CR-wise report inventory; never
 bypasses hospital authentication or assumes catalogue metadata are results.
 """
 from __future__ import annotations
@@ -28,6 +28,7 @@ from pypdf import PdfReader, PdfWriter
 LIST_URL = "https://nimsts.edu.in/HBIMS/services/restful/invService/reportList"
 PDF_URL = "https://www.nimsts.edu.in/HISInvestigationG5/new_investigation/invDuplicateResultReportPrinting.cnt"
 HOSTS = {"nimsts.edu.in", "www.nimsts.edu.in"}
+INVENTORY_URL = "https://www.nimsts.edu.in/HISInvestigationG5/new_investigation/viewcrnowisereportprocess.cnt"
 CR = re.compile(r"^\d{15}$")
 TOKEN = re.compile(r"^[A-Za-z0-9._@()+ -]{1,512}$")
 PDF_CR = re.compile(r"\b(?:PAT(?:IENT)?\s*)?CR\s*(?:NO\.?|NUMBER|#)?\s*[:=\-]?\s*(\d{15})\b", re.I)
@@ -211,6 +212,10 @@ class Result:
             row["status"] == "verified" for row in self.rows
         )
 
+class IdentityConflict(ValueError):
+    """Do not fall back after a source identity conflict."""
+
+
 def load_catalogue(cr, client):
     if not CR.fullmatch(cr):
         raise ValueError("CR number must have exactly 15 digits")
@@ -222,10 +227,129 @@ def load_catalogue(cr, client):
     rows = catalogue(payload)
     returned_crs = patient_crs(payload, rows)
     if returned_crs and returned_crs != {cr}:
-        raise ValueError("Conflicting patient CR in report catalogue; stopped")
+        raise IdentityConflict("Conflicting patient CR in report catalogue; stopped")
     return rows, bool(returned_crs)
 
+def inventory_enabled():
+    return os.getenv("NIMS_CR_REPORT_INVENTORY_ENABLED", "").strip().lower() == "true"
+
+
+def parse_report_inventory(html, cr):
+    """Read the Android six-column CR-wise inventory without guessing links."""
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(html, "html.parser")
+    if soup.select_one('input[type="password"]'):
+        raise PermissionError("Hospital login is required")
+    for tag in soup.select("script, style, template, noscript"):
+        tag.decompose()
+    if set(PDF_CR.findall(soup.get_text(" ", strip=True))) != {cr}:
+        raise IdentityConflict("Report inventory did not independently confirm requested CR")
+    rows = []
+    for tr in soup.select("tr"):
+        cells = tr.find_all("td", recursive=False)
+        if len(cells) != 6:
+            continue
+        values = [cell.get_text(" ", strip=True) for cell in cells]
+        if "view report" not in values[-1].lower():
+            continue
+        urls = set()
+        for control in cells[-1].select("[onclick], [href], [data-url]"):
+            for attr in ("href", "data-url"):
+                raw = control.get(attr, "")
+                if raw:
+                    absolute = urljoin(INVENTORY_URL, raw)
+                    if allowed(absolute, document=True):
+                        candidate = report_url({"reportUrl": absolute})
+                        if candidate:
+                            urls.add(candidate)
+            for match in re.finditer(r"""(?i)\bprintReport\s*\(\s*(['"])([^'"]+)\1\s*\)""",
+                                     control.get("onclick", "")):
+                candidate = report_url({"fileName": match.group(2)})
+                if candidate:
+                    urls.add(candidate)
+        pair = [p.strip() for p in values[2].split("/")]
+        row = {"testname": values[1], "department": values[0],
+               "sourceSampleLabText": values[2], "collectionDate": values[3],
+               "reportNumber": values[4], "source_kind": "cr_wise_inventory", "crNo": cr}
+        if len(pair) == 2 and all(pair):
+            row["sampleNumber"], row["labNo"] = pair
+        if len(urls) == 1:
+            row["reportUrl"] = next(iter(urls))
+        rows.append(row)
+        if len(rows) >= 500:
+            break
+    return rows
+
+
+def load_html_inventory(cr, client):
+    """Follow the known form, using the same approved NIMS HTTP session."""
+    from bs4 import BeautifulSoup
+    landing = get_nims(client, INVENTORY_URL, 4_000_000)
+    soup = BeautifulSoup(landing, "html.parser")
+    if soup.select_one('input[type="password"]'):
+        raise PermissionError("Hospital login is required")
+    forms = soup.select('form[name="viewExternalInvFB"], form#viewExternalInvFB, form[action*="viewcrnowisereportprocess.cnt"]')
+    if len(forms) != 1 or forms[0].select_one('input[name="patCrNo"]') is None:
+        raise ValueError("Expected CR-wise report form is unavailable")
+    form = forms[0]
+    action = urljoin(INVENTORY_URL, form.get("action") or INVENTORY_URL)
+    if (not allowed(action) or urlsplit(action).path != urlsplit(INVENTORY_URL).path
+            or urlsplit(action).query or urlsplit(action).fragment):
+        raise ValueError("Unexpected report form destination")
+    data = {}
+    for field in form.select('input[type="hidden"][name]'):
+        name = field["name"]
+        if name.lower() not in ("hmode", "patcrno"):
+            if name in data:
+                raise ValueError("Ambiguous report form")
+            data[name] = field.get("value", "")
+    data.update({"hmode": "SHOWPATDETAILS", "patCrNo": cr})
+    with client.stream("POST", action, data=data, follow_redirects=False,
+                       headers={"Origin": "https://www.nimsts.edu.in", "Referer": INVENTORY_URL,
+                                "Accept": "text/html,application/xhtml+xml"}) as response:
+        if response.status_code in (401, 403) or "loginlogin.action" in response.headers.get("location", "").lower():
+            raise PermissionError("Hospital login is required")
+        response.raise_for_status()
+        body = bytearray()
+        for chunk in response.iter_bytes():
+            body.extend(chunk)
+            if len(body) > 4_000_000:
+                raise ValueError("Report inventory exceeded size limit")
+    return parse_report_inventory(bytes(body), cr)
+
+
+def load_report_inventory(cr, client):
+    """REST and HTML rows remain independent; never join by title or date."""
+    if not inventory_enabled():
+        rows, verified = load_catalogue(cr, client)
+        return rows, verified, "disabled"
+    if not re.fullmatch(r"[0-9]{15}", cr):
+        raise ValueError("Invalid CR")
+    try:
+        rows, verified = load_catalogue(cr, client)
+        rest_ok = True
+    except IdentityConflict:
+        raise
+    except (PermissionError, ValueError, httpx.HTTPError):
+        rows, verified, rest_ok = [], False, False
+    try:
+        html_rows = load_html_inventory(cr, client)
+    except IdentityConflict:
+        raise
+    except PermissionError:
+        if not rest_ok:
+            raise
+        return rows, verified, "nims_login_required"
+    except (ValueError, httpx.HTTPError):
+        if not rest_ok:
+            raise
+        return rows, verified, "unavailable"
+    # The REST CR echo status remains independent of HTML identity.
+    return html_rows + rows, verified, "verified" if html_rows else "verified_empty"
+
+
 def retrieve(cr, client):
+    # Preserve the legacy bulk workflow and its existing data scope.
     rows, _ = load_catalogue(cr, client)
     result = Result(cr)
     writer = PdfWriter()
@@ -288,7 +412,7 @@ def retrieve(cr, client):
         result.warnings.append("Partial results: reports without an accessible, independently CR-verified PDF are excluded.")
     if not result.rows:
         result.warnings.append("NIMS returned no catalogue rows; cannot establish report completeness.")
-    if len(rows) == 500:
+    if len(rows) >= 500:
         result.warnings.append("Only the first 500 catalogue rows were considered; completeness cannot be established.")
     if result.rows and not result.documents:
         result.warnings.append("REST catalogue metadata is not proof that original PDF files were retrieved.")
@@ -383,7 +507,7 @@ def list_reports(cr: str = Form(...), __=Depends(require_patient_access), _=Depe
         return page("<div class='notice'>Please enter exactly 15 digits.</div>")
     try:
         with httpx.Client(timeout=httpx.Timeout(30, connect=10), follow_redirects=False) as client:
-            rows, explicit_cr = load_catalogue(cr, client)
+            rows, explicit_cr, inventory_status = load_report_inventory(cr, client)
     except (PermissionError, ValueError, httpx.HTTPError):
         return page("<div class='notice'>NIMS did not return a usable report list.</div>")
     stamp = int(time.time())
@@ -404,7 +528,9 @@ def list_reports(cr: str = Form(...), __=Depends(require_patient_access), _=Depe
             action = "<small>No PDF reference in REST</small>"
         items.append("<li><strong>" + title + "</strong> " + date + action + "</li>")
     identity = "NIMS returned a matching CR." if explicit_cr else "NIMS did not return a CR in the list. The original PDF must confirm it."
-    detail = " This list may be capped." if len(rows) == 500 else ""
+    detail = " This list may be capped." if len(rows) >= 500 else ""
+    if inventory_status != "disabled":
+        detail += " CR-wise inventory: " + escape(inventory_status) + "."
     return page("<h2>Report list</h2><p>" + str(len(rows)) + " listed. " + identity + detail +
                 " PDFs are checked only when opened.</p><ul>" + "".join(items) + "</ul>")
 
@@ -417,7 +543,7 @@ def fetch_selected_report(cr, reference, *, service_token=None):
         raise HTTPException(410, "Refresh the report list")
     try:
         with httpx.Client(timeout=httpx.Timeout(30, connect=10), follow_redirects=False) as client:
-            rows, _ = load_catalogue(cr, client)
+            rows, _, _ = load_report_inventory(cr, client)
             source = next(
                 (url for raw in rows if (url := report_url(raw)) and hmac.compare_digest(
                     selected_report_ref(cr, raw, url, stamp, service_token=service_token), reference
@@ -498,6 +624,7 @@ def mcp_catalogue_row(raw, cr, timestamp, service_token):
         "test": (first(raw, TITLE_KEYS) or "Investigation report")[:140],
         "source_date": first(raw, DATE_KEYS)[:40],
         "pdf_reference": "source_reference_present" if source else "not_returned_by_rest",
+        **({"source_kind": "cr_wise_inventory", "collection_date": first(raw, COLLECTION_KEYS)[:40]} if raw.get("source_kind") == "cr_wise_inventory" else {}),
     }
     if source and mcp_pdf_enabled():
         row["selection"] = selected_report_ref(cr, raw, source, timestamp, service_token=service_token)
@@ -512,15 +639,18 @@ def fetch_mcp_catalogue(cr: str = Form(...), __=Depends(require_patient_access),
         raise HTTPException(422, "CR number must have exactly 15 digits")
     try:
         with httpx.Client(timeout=httpx.Timeout(30, connect=10), follow_redirects=False) as client:
-            rows, explicit_cr = load_catalogue(cr, client)
-    except (PermissionError, ValueError, httpx.HTTPError):
+            rows, explicit_cr, inventory_status = load_report_inventory(cr, client)
+    except PermissionError:
+        raise HTTPException(403, "Hospital login is required") from None
+    except (ValueError, httpx.HTTPError):
         raise HTTPException(502, "NIMS did not provide a usable catalogue") from None
     timestamp = int(time.time())
     service_token = os.getenv("NIMS_MCP_SERVICE_TOKEN", "").strip()
     return protect(JSONResponse({
-        "source": "NIMS REST report catalogue; no lab values or PDFs retrieved",
+        "source": "NIMS report inventory and/or REST catalogue; no lab values or PDFs retrieved" if inventory_enabled() else "NIMS REST report catalogue; no lab values or PDFs retrieved",
+        "inventory_status": inventory_status,
         "catalogue_rows": len(rows),
-        "catalogue_may_be_capped": len(rows) == 500,
+        "catalogue_may_be_capped": len(rows) >= 500,
         "catalogue_cr_evidence": "matched" if explicit_cr else "no CR returned",
         "truncated": len(rows) > 50,
         "reports": [mcp_catalogue_row(raw, cr, timestamp, service_token) for raw in rows[:50]],
