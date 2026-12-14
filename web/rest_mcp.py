@@ -10,7 +10,7 @@ import httpx
 from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("NIMS REST Report Catalogue")
-ENDPOINT = "http://127.0.0.1:8000/api/v1/fetch"
+ENDPOINT = "http://127.0.0.1:8000/api/v1/mcp/catalogue"
 CR_PATTERN = re.compile(r"[0-9]{15}", re.ASCII)
 
 
@@ -25,12 +25,13 @@ def sanitize_inventory(payload):
     limit = 50
     return {
         "source": "NIMS REST report catalogue; does not contain lab values",
-        "catalogue_rows": len(reports),
+        "catalogue_rows": payload["catalogue_rows"],
+        "catalogue_may_be_capped": payload.get("catalogue_may_be_capped") is True,
+        "catalogue_cr_evidence": "matched" if payload.get("catalogue_cr_evidence") == "matched" else "no CR returned",
         "rows_returned": min(len(reports), limit),
-        "truncated": len(reports) > limit,
+        "truncated": payload.get("truncated") is True or len(reports) > limit,
         "reports": [
-            {"test": clean(row.get("title"), 140), "source_date": clean(row.get("date"), 40),
-             "pdf_status": clean(row.get("status"), 40)}
+            {"test": clean(row.get("test"), 140), "source_date": clean(row.get("source_date"), 40)}
             for row in reports[:limit]
         ],
     }
@@ -43,13 +44,12 @@ def lookup_report_catalogue(cr: str) -> dict:
         return {"status": "invalid_cr", "message": "Enter exactly 15 digits."}
     if os.getenv("NIMS_MCP_CATALOGUE_ENABLED", "").strip().lower() != "true":
         return {"status": "disabled", "message": "This connector is not enabled for clinical data."}
-    username = os.getenv("NIMS_WEB_USERNAME", "")
-    password = os.getenv("NIMS_WEB_PASSWORD", "")
-    if not username or len(password) < 16:
+    token = os.getenv("NIMS_MCP_SERVICE_TOKEN", "").strip()
+    if len(token) < 32:
         return {"status": "not_configured"}
     try:
         with httpx.Client(timeout=40, follow_redirects=False, trust_env=False) as client:
-            response = client.post(ENDPOINT, data={"cr": cr}, auth=(username, password))
+            response = client.post(ENDPOINT, data={"cr": cr}, headers={"Authorization": "Bearer " + token})
             response.raise_for_status()
             return {"status": "ok", **sanitize_inventory(response.json())}
     except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError):
