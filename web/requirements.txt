@@ -5,3 +5,4 @@ pypdf>=5,<7
 python-multipart>=0.0.18,<1
 google-api-python-client>=2,<3
 google-auth>=2,<3
+beautifulsoup4>=4.12,<5
