@@ -335,15 +335,15 @@ def public_inventory(result, token=""):
     }
 
 
-CSS = """<style>body{font-family:system-ui,sans-serif;max-width:960px;margin:30px auto;padding:0 16px;color:#1b2533;background:#f7f8fa}main{background:white;border:1px solid #dde2e8;border-radius:12px;padding:24px}h1{font-size:1.5rem}form{display:flex;gap:10px;flex-wrap:wrap;margin:20px 0}input{padding:12px;flex:1;min-width:200px;border:1px solid #bac5d0;border-radius:7px}button,a.download{padding:12px 17px;color:#fff;background:#155bad;border:0;border-radius:7px;text-decoration:none;cursor:pointer}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:9px 4px;border-bottom:1px solid #e6eaf0}small,.muted{color:#5e6875}.notice{background:#fff7e4;padding:11px;border:1px solid #eadab5;border-radius:7px;margin:12px 0}</style>"""
+CSS = """<style>body{font-family:system-ui,sans-serif;max-width:960px;margin:30px auto;padding:0 16px;color:#1b2533;background:#f7f8fa}main{background:white;border:1px solid #dde2e8;border-radius:12px;padding:24px}h1{font-size:1.5rem}form{display:flex;gap:10px;flex-wrap:wrap;margin:20px 0}input{padding:12px;flex:1;min-width:200px;border:1px solid #bac5d0;border-radius:7px}button,a.download{padding:12px 17px;color:#fff;background:#155bad;border:0;border-radius:7px;text-decoration:none;cursor:pointer}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:9px 4px;border-bottom:1px solid #e6eaf0}small,.muted{color:#5e6875}.notice{background:#fff7e4;padding:11px;border:1px solid #eadab5;border-radius:7px;margin:12px 0}form input{min-width:0;font-size:1rem}button,.download,.report-link{min-height:44px;box-sizing:border-box}.download,.report-link{display:inline-flex;align-items:center}.report-link{padding:0 8px}.report-title{overflow-wrap:anywhere}.report-table{width:100%}button:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid #155bad;outline-offset:3px}@media(max-width:600px){body{margin:12px auto;padding:0 10px}main{padding:16px}form{display:grid;grid-template-columns:minmax(0,1fr)}.download,.report-link{width:100%;justify-content:center}.report-table,.report-table tbody{display:block}.report-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}.report-table tr{display:grid;gap:5px;margin:0 0 12px;padding:10px 12px;border:1px solid #dde2e8;border-radius:9px}.report-table td{display:grid;grid-template-columns:minmax(76px,auto) minmax(0,1fr);gap:9px;border:0;padding:2px 0;overflow-wrap:anywhere}.report-table td::before{content:attr(data-label);color:#5e6875;font-size:.82rem}.report-table td.report-title,.report-table td.report-action{display:block}.report-table td.report-title::before,.report-table td.report-action::before{content:none}.report-title{font-weight:650}.report-table td.report-action{padding-top:4px}}</style>"""
 
 def page(body, *, allow_fetch=True):
     disabled = "" if allow_fetch else " disabled"
     content = ("<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
                "<title>NIMS Results</title>" + CSS + "</head><body><main><h1>NIMS Results</h1>"
                "<p class='muted'>CR lookup · Original reports · Authorized staff only</p>"
-               "<form method='post' action='/fetch'><input name='cr' aria-label='15-digit CR' placeholder='15-digit CR number' pattern='[0-9]{15}' maxlength='15' inputmode='numeric' autocomplete='off' required" + disabled + ">"
-               "<button type='submit'" + disabled + ">Fetch all available reports</button></form>" + body + "</main></body></html>")
+               "<form method='post' action='/fetch'><input name='cr' aria-label='15-digit CR' placeholder='15-digit CR number' enterkeyhint='search' pattern='[0-9]{15}' maxlength='15' inputmode='numeric' autocomplete='off' required" + disabled + ">"
+               "<button type='submit'" + disabled + ">Find reports</button></form>" + body + "</main></body></html>")
     return protect(HTMLResponse(content))
 
 @app.get("/health")
@@ -381,15 +381,15 @@ def fetch(cr: str = Form(...), __=Depends(require_patient_access), _=Depends(req
             + " · CR-verified PDFs: " + str(result.verified) + " · Coverage: "
             + ("complete relative to catalogue" if result.complete else "partial") + "</p>"
             + link + notes + "<p>Google Drive: " + escape(result.drive_status) + "</p>"
-            + "<h2>Report inventory</h2><table><tr><th>#</th><th>Test</th><th>Requisition</th><th>Source date</th><th>PDF status</th><th>PDF</th></tr>"
-            + "".join("<tr><td>" + str(row["index"]) + "</td><td>" + escape(row["title"])
-                      + "</td><td>" + escape(row["reqdno"]) + "</td><td>"
-                      + escape(row["date"]) + "</td><td>"
-                      + escape(row["status"].replace("_", " ")) + "</td><td>"
-                      + ("<a href='/download/" + token + "/report/" + str(row.get("duplicate_of", row["index"]))
+            + "<h2>Report inventory</h2><table class='report-table' aria-label='Report inventory'><thead><tr><th scope='col'>#</th><th scope='col'>Test</th><th scope='col'>Requisition</th><th scope='col'>Source date</th><th scope='col'>PDF status</th><th scope='col'>PDF</th></tr></thead><tbody>"
+            + "".join("<tr><td data-label='#'>" + str(row["index"]) + "</td><td class='report-title'>" + escape(row["title"])
+                      + "</td><td data-label='Requisition'>" + escape(row["reqdno"]) + "</td><td data-label='Source date'>"
+                      + escape(row["date"]) + "</td><td data-label='PDF status'>"
+                      + escape(row["status"].replace("_", " ")) + "</td><td class='report-action'>"
+                      + ("<a class='report-link' href='/download/" + token + "/report/" + str(row.get("duplicate_of", row["index"]))
                          + "'>Original PDF</a>" if token and row.get("duplicate_of", row["index"]) in result.documents else "—")
                       + "</td></tr>" for row in result.rows)
-            + "</table>")
+            + "</tbody></table>")
     return page(body)
 
 @app.post("/api/v1/fetch")
