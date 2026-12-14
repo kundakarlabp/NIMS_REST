@@ -20,7 +20,7 @@ from html import escape
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 import httpx
-from fastapi import Depends, FastAPI, Form, HTTPException
+from fastapi import Depends, FastAPI, Form, Header, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pypdf import PdfReader, PdfWriter
@@ -211,7 +211,7 @@ class Result:
             row["status"] == "verified" for row in self.rows
         )
 
-def retrieve(cr, client):
+def load_catalogue(cr, client):
     if not CR.fullmatch(cr):
         raise ValueError("CR number must have exactly 15 digits")
     url = LIST_URL + "?" + urlencode({"crNo": cr, "hosCode": os.getenv("NIMS_HOSPITAL_CODE", "33101")})
@@ -223,6 +223,10 @@ def retrieve(cr, client):
     returned_crs = patient_crs(payload, rows)
     if returned_crs and returned_crs != {cr}:
         raise ValueError("Conflicting patient CR in report catalogue; stopped")
+    return rows, bool(returned_crs)
+
+def retrieve(cr, client):
+    rows, _ = load_catalogue(cr, client)
     result = Result(cr)
     writer = PdfWriter()
     cached = {}
@@ -391,6 +395,42 @@ def fetch(cr: str = Form(...), __=Depends(require_patient_access), _=Depends(req
                       + "</td></tr>" for row in result.rows)
             + "</table>")
     return page(body)
+
+def require_catalogue_service(authorization: str | None = Header(None)):
+    if os.getenv("NIMS_MCP_CATALOGUE_ENABLED", "").strip().lower() != "true":
+        raise HTTPException(503, "Catalogue service is disabled")
+    token = os.getenv("NIMS_MCP_SERVICE_TOKEN", "").strip()
+    if len(token) < 32:
+        raise HTTPException(503, "Catalogue service credential is not configured")
+    if not authorization or not hmac.compare_digest(authorization.encode(), ("Bearer " + token).encode()):
+        raise HTTPException(401, "Catalogue service authorization required", headers={"WWW-Authenticate": "Bearer"})
+
+@app.post("/api/v1/mcp/catalogue")
+def fetch_mcp_catalogue(cr: str = Form(...), __=Depends(require_patient_access),
+                        _=Depends(require_catalogue_service)):
+    """Catalogue only: no PDF retrieval, download tokens, or Drive writes."""
+    if not re.fullmatch(r"[0-9]{15}", cr):
+        raise HTTPException(422, "CR number must have exactly 15 digits")
+    try:
+        with httpx.Client(timeout=httpx.Timeout(30, connect=10), follow_redirects=False) as client:
+            rows, explicit_cr = load_catalogue(cr, client)
+    except (PermissionError, ValueError, httpx.HTTPError):
+        raise HTTPException(502, "NIMS did not provide a usable catalogue") from None
+    return protect(JSONResponse({
+        "source": "NIMS REST report catalogue; no lab values or PDFs retrieved",
+        "catalogue_rows": len(rows),
+        "catalogue_may_be_capped": len(rows) == 500,
+        "catalogue_cr_evidence": "matched" if explicit_cr else "no CR returned",
+        "truncated": len(rows) > 50,
+        "reports": [
+            {
+                "test": (first(row, TITLE_KEYS) or "Investigation report")[:140],
+                "source_date": first(row, DATE_KEYS)[:40],
+            }
+            for row in rows[:50]
+        ],
+    }))
+
 
 @app.post("/api/v1/fetch")
 def fetch_json(cr: str = Form(...), __=Depends(require_patient_access), _=Depends(require_staff)):
