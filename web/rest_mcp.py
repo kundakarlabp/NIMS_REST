@@ -31,7 +31,11 @@ def sanitize_inventory(payload):
         "rows_returned": min(len(reports), limit),
         "truncated": payload.get("truncated") is True or len(reports) > limit,
         "reports": [
-            {"test": clean(row.get("test"), 140), "source_date": clean(row.get("source_date"), 40)}
+            {"test": clean(row.get("test"), 140), "source_date": clean(row.get("source_date"), 40),
+             "pdf_reference": (
+                 row["pdf_reference"] if row.get("pdf_reference") in
+                 ("source_reference_present", "not_returned_by_rest") else "unknown"
+             )}
             for row in reports[:limit]
         ],
     }
