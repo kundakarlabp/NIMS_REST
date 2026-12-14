@@ -26,7 +26,8 @@ def sanitize_inventory(payload):
     # Cap the number of rows sent to chat and say explicitly when truncated.
     limit = 50
     return {
-        "source": "NIMS REST report catalogue; does not contain lab values",
+        "source": "NIMS report inventory; does not contain lab values",
+        "inventory_status": payload.get("inventory_status") if payload.get("inventory_status") in ("disabled", "verified", "verified_empty", "nims_login_required", "unavailable") else "unknown",
         "catalogue_rows": payload["catalogue_rows"],
         "catalogue_may_be_capped": payload.get("catalogue_may_be_capped") is True,
         "catalogue_cr_evidence": "matched" if payload.get("catalogue_cr_evidence") == "matched" else "no CR returned",
@@ -34,6 +35,7 @@ def sanitize_inventory(payload):
         "truncated": payload.get("truncated") is True or len(reports) > limit,
         "reports": [
             {"test": clean(row.get("test"), 140), "source_date": clean(row.get("source_date"), 40),
+             **({"source_kind": "cr_wise_inventory", "collection_date": clean(row.get("collection_date"), 40)} if row.get("source_kind") == "cr_wise_inventory" else {}),
              "pdf_reference": (
                  row["pdf_reference"] if row.get("pdf_reference") in
                  ("source_reference_present", "not_returned_by_rest") else "unknown"
@@ -59,6 +61,8 @@ def lookup_report_catalogue(cr: str) -> dict:
     try:
         with httpx.Client(timeout=40, follow_redirects=False, trust_env=False) as client:
             response = client.post(ENDPOINT, data={"cr": cr}, headers={"Authorization": "Bearer " + token})
+            if response.status_code == 403:
+                return {"status": "nims_login_required"}
             response.raise_for_status()
             return {"status": "ok", **sanitize_inventory(response.json())}
     except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError):
