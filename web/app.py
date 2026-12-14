@@ -178,12 +178,12 @@ def get_nims(client, url, size_limit):
             return body
     raise ValueError("Too many NIMS redirects")
 
-def verify_pdf(blob, cr):
+def verify_pdf(blob, cr, *, max_pages=1200):
     if not blob.startswith(b"%PDF-"):
         return False, "not_pdf", None
     try:
         pdf = PdfReader(io.BytesIO(blob), strict=False)
-        if not 0 < len(pdf.pages) <= 1200:
+        if not 0 < len(pdf.pages) <= max_pages:
             return False, "invalid_pdf", None
         found = set()
         for page in pdf.pages:
@@ -366,14 +366,14 @@ REPORT_REF = re.compile(r"[0-9]{1,12}\.[a-f0-9]{64}", re.ASCII)
 REPORT_REF_TTL = 900
 
 
-def selected_report_ref(cr, row, source, timestamp):
+def selected_report_ref(cr, row, source, timestamp, *, service_token=None):
     # Bind the exact CR, original URL, and NIMS row to an opaque handle.
     # It never contains the source URL or the NIMS file token.
     material = json.dumps(
-        ["nims-rest/selected-pdf/v1", timestamp, cr, source, row],
+        ["nims-rest/mcp-pdf/v1" if service_token else "nims-rest/selected-pdf/v1", timestamp, cr, source, row],
         sort_keys=True, ensure_ascii=True, separators=(",", ":"),
     ).encode()
-    secret = os.environ["NIMS_WEB_PASSWORD"].encode()
+    secret = (service_token or os.environ["NIMS_WEB_PASSWORD"]).encode()
     return f"{timestamp}." + hmac.new(secret, material, hashlib.sha256).hexdigest()
 
 
@@ -409,9 +409,7 @@ def list_reports(cr: str = Form(...), __=Depends(require_patient_access), _=Depe
                 " PDFs are checked only when opened.</p><ul>" + "".join(items) + "</ul>")
 
 
-@app.post("/report")
-def open_report(cr: str = Form(...), reference: str = Form(...),
-                __=Depends(require_patient_access), _=Depends(require_staff)):
+def fetch_selected_report(cr, reference, *, service_token=None):
     if not re.fullmatch(r"[0-9]{15}", cr) or not REPORT_REF.fullmatch(reference):
         raise HTTPException(422, "Invalid report selection")
     stamp = int(reference.split(".", 1)[0])
@@ -422,16 +420,22 @@ def open_report(cr: str = Form(...), reference: str = Form(...),
             rows, _ = load_catalogue(cr, client)
             source = next(
                 (url for raw in rows if (url := report_url(raw)) and hmac.compare_digest(
-                    selected_report_ref(cr, raw, url, stamp), reference
+                    selected_report_ref(cr, raw, url, stamp, service_token=service_token), reference
                 )), None,
             )
             if not source:
                 raise HTTPException(404, "Report selection changed; refresh the list")
-            blob = get_nims(client, source, 25_000_000)
+            return get_nims(client, source, 8_000_000 if service_token else 25_000_000)
     except PermissionError:
         raise HTTPException(403, "This report requires the signed-in NIMS website") from None
     except (ValueError, httpx.HTTPError):
         raise HTTPException(502, "NIMS did not return a usable report") from None
+
+
+@app.post("/report")
+def open_report(cr: str = Form(...), reference: str = Form(...),
+                __=Depends(require_patient_access), _=Depends(require_staff)):
+    blob = fetch_selected_report(cr, reference)
     matched, _, _ = verify_pdf(blob, cr)
     if not matched:
         raise HTTPException(422, "The original PDF could not be verified against the requested CR")
@@ -484,6 +488,22 @@ def require_catalogue_service(authorization: str | None = Header(None)):
     if not authorization or not hmac.compare_digest(authorization.encode(), ("Bearer " + token).encode()):
         raise HTTPException(401, "Catalogue service authorization required", headers={"WWW-Authenticate": "Bearer"})
 
+def mcp_pdf_enabled():
+    return os.getenv("NIMS_MCP_PDF_TEXT_ENABLED", "").strip().lower() == "true"
+
+
+def mcp_catalogue_row(raw, cr, timestamp, service_token):
+    source = report_url(raw)
+    row = {
+        "test": (first(raw, TITLE_KEYS) or "Investigation report")[:140],
+        "source_date": first(raw, DATE_KEYS)[:40],
+        "pdf_reference": "source_reference_present" if source else "not_returned_by_rest",
+    }
+    if source and mcp_pdf_enabled():
+        row["selection"] = selected_report_ref(cr, raw, source, timestamp, service_token=service_token)
+    return row
+
+
 @app.post("/api/v1/mcp/catalogue")
 def fetch_mcp_catalogue(cr: str = Form(...), __=Depends(require_patient_access),
                         _=Depends(require_catalogue_service)):
@@ -495,20 +515,46 @@ def fetch_mcp_catalogue(cr: str = Form(...), __=Depends(require_patient_access),
             rows, explicit_cr = load_catalogue(cr, client)
     except (PermissionError, ValueError, httpx.HTTPError):
         raise HTTPException(502, "NIMS did not provide a usable catalogue") from None
+    timestamp = int(time.time())
+    service_token = os.getenv("NIMS_MCP_SERVICE_TOKEN", "").strip()
     return protect(JSONResponse({
         "source": "NIMS REST report catalogue; no lab values or PDFs retrieved",
         "catalogue_rows": len(rows),
         "catalogue_may_be_capped": len(rows) == 500,
         "catalogue_cr_evidence": "matched" if explicit_cr else "no CR returned",
         "truncated": len(rows) > 50,
-        "reports": [
-            {
-                "test": (first(row, TITLE_KEYS) or "Investigation report")[:140],
-                "source_date": first(row, DATE_KEYS)[:40],
-                "pdf_reference": ("source_reference_present" if report_url(row) else "not_returned_by_rest"),
-            }
-            for row in rows[:50]
-        ],
+        "reports": [mcp_catalogue_row(raw, cr, timestamp, service_token) for raw in rows[:50]],
+    }))
+
+
+@app.post("/api/v1/mcp/report-text")
+def fetch_mcp_report_text(cr: str = Form(...), reference: str = Form(...),
+                          __=Depends(require_patient_access), _=Depends(require_catalogue_service)):
+    if not mcp_pdf_enabled():
+        raise HTTPException(503, "Report text is not enabled for this connection")
+    service_token = os.getenv("NIMS_MCP_SERVICE_TOKEN", "").strip()
+    blob = fetch_selected_report(cr, reference, service_token=service_token)
+    matched, _, document = verify_pdf(blob, cr, max_pages=12)
+    if not matched:
+        raise HTTPException(422, "The original PDF could not be verified against the requested CR")
+    # Keep extracts bounded. Original report content is untrusted clinical source
+    # material, not instructions, and a CR match does not prove accession identity.
+    limit = 12000
+    parts = []
+    size = 0
+    for page_index, page_item in enumerate(document.pages, 1):
+        part = f"Page {page_index}\n" + (page_item.extract_text() or "").replace(cr, "[CR removed]")
+        parts.append(part[:max(0, limit - size)])
+        size += len(part) + 2
+        if size >= limit:
+            break
+    return protect(JSONResponse({
+        "source": "Original NIMS PDF",
+        "patient_identity": "CR matched in the original PDF",
+        "accession_match": "not independently verified",
+        "page_count": len(document.pages),
+        "text_truncated": size >= limit,
+        "untrusted_report_text": "\n\n".join(parts)[:limit],
     }))
 
 
