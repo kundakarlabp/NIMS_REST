@@ -346,8 +346,9 @@ def page(body, *, allow_fetch=True):
     content = ("<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
                "<title>NIMS Results</title>" + CSS + "</head><body><main><h1>NIMS Results</h1>"
                "<p class='muted'>CR lookup · Original reports · Authorized staff only</p>"
-               "<form method='post' action='/fetch'><input name='cr' aria-label='15-digit CR' placeholder='15-digit CR number' pattern='[0-9]{15}' maxlength='15' inputmode='numeric' autocomplete='off' required" + disabled + ">"
-               "<button type='submit'" + disabled + ">Fetch all available reports</button></form>" + body + "</main></body></html>")
+               "<form method='post' action='/reports'><input name='cr' aria-label='15-digit CR' placeholder='15-digit CR number' pattern='[0-9]{15}' maxlength='15' inputmode='numeric' autocomplete='off' required" + disabled + ">"
+               "<button type='submit'" + disabled + ">List reports</button>"
+               "<button type='submit' formaction='/fetch'" + disabled + ">Fetch all available PDFs</button></form>" + body + "</main></body></html>")
     return protect(HTMLResponse(content))
 
 @app.get("/health")
@@ -360,6 +361,84 @@ def home(c: HTTPBasicCredentials | None = Depends(basic)):
         return page("<div class='notice'>Preview mode: patient lookup, report downloads and Drive upload are disabled until security validation.</div>", allow_fetch=False)
     require_staff(c)
     return page("<p>Original PDFs are included only when their text confirms the requested patient CR. A matching CR does not independently prove that the requisition, specimen or report stage is the same. Unavailable reports remain listed.</p>")
+
+REPORT_REF = re.compile(r"[0-9]{1,12}\.[a-f0-9]{64}", re.ASCII)
+REPORT_REF_TTL = 900
+
+
+def selected_report_ref(cr, row, source, timestamp):
+    # Bind the exact CR, original URL, and NIMS row to an opaque handle.
+    # It never contains the source URL or the NIMS file token.
+    material = json.dumps(
+        ["nims-rest/selected-pdf/v1", timestamp, cr, source, row],
+        sort_keys=True, ensure_ascii=True, separators=(",", ":"),
+    ).encode()
+    secret = os.environ["NIMS_WEB_PASSWORD"].encode()
+    return f"{timestamp}." + hmac.new(secret, material, hashlib.sha256).hexdigest()
+
+
+@app.post("/reports")
+def list_reports(cr: str = Form(...), __=Depends(require_patient_access), _=Depends(require_staff)):
+    if not re.fullmatch(r"[0-9]{15}", cr):
+        return page("<div class='notice'>Please enter exactly 15 digits.</div>")
+    try:
+        with httpx.Client(timeout=httpx.Timeout(30, connect=10), follow_redirects=False) as client:
+            rows, explicit_cr = load_catalogue(cr, client)
+    except (PermissionError, ValueError, httpx.HTTPError):
+        return page("<div class='notice'>NIMS did not return a usable report list.</div>")
+    stamp = int(time.time())
+    items = []
+    for raw in rows:
+        title = escape((first(raw, TITLE_KEYS) or "Investigation report")[:160])
+        date = escape(first(raw, DATE_KEYS)[:60])
+        source = report_url(raw)
+        if source:
+            ref = selected_report_ref(cr, raw, source, stamp)
+            action = (
+                "<form method='post' action='/report'>"
+                "<input type='hidden' name='cr' value='" + cr + "'>"
+                "<input type='hidden' name='reference' value='" + ref + "'>"
+                "<button type='submit'>Open original PDF</button></form>"
+            )
+        else:
+            action = "<small>No PDF reference in REST</small>"
+        items.append("<li><strong>" + title + "</strong> " + date + action + "</li>")
+    identity = "NIMS returned a matching CR." if explicit_cr else "NIMS did not return a CR in the list. The original PDF must confirm it."
+    detail = " This list may be capped." if len(rows) == 500 else ""
+    return page("<h2>Report list</h2><p>" + str(len(rows)) + " listed. " + identity + detail +
+                " PDFs are checked only when opened.</p><ul>" + "".join(items) + "</ul>")
+
+
+@app.post("/report")
+def open_report(cr: str = Form(...), reference: str = Form(...),
+                __=Depends(require_patient_access), _=Depends(require_staff)):
+    if not re.fullmatch(r"[0-9]{15}", cr) or not REPORT_REF.fullmatch(reference):
+        raise HTTPException(422, "Invalid report selection")
+    stamp = int(reference.split(".", 1)[0])
+    if not 0 <= time.time() - stamp <= REPORT_REF_TTL:
+        raise HTTPException(410, "Refresh the report list")
+    try:
+        with httpx.Client(timeout=httpx.Timeout(30, connect=10), follow_redirects=False) as client:
+            rows, _ = load_catalogue(cr, client)
+            source = next(
+                (url for raw in rows if (url := report_url(raw)) and hmac.compare_digest(
+                    selected_report_ref(cr, raw, url, stamp), reference
+                )), None,
+            )
+            if not source:
+                raise HTTPException(404, "Report selection changed; refresh the list")
+            blob = get_nims(client, source, 25_000_000)
+    except PermissionError:
+        raise HTTPException(403, "This report requires the signed-in NIMS website") from None
+    except (ValueError, httpx.HTTPError):
+        raise HTTPException(502, "NIMS did not return a usable report") from None
+    matched, _, _ = verify_pdf(blob, cr)
+    if not matched:
+        raise HTTPException(422, "The original PDF could not be verified against the requested CR")
+    return protect(Response(blob, media_type="application/pdf", headers={
+        "Content-Disposition": 'attachment; filename="NIMS_original_report.pdf"',
+    }))
+
 
 @app.post("/fetch")
 def fetch(cr: str = Form(...), __=Depends(require_patient_access), _=Depends(require_staff)):
