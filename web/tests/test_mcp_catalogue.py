@@ -54,6 +54,16 @@ class CatalogueRouteTest(unittest.TestCase):
         self.assertNotIn("secret-req", answer.text)
         self.assertNotIn("download", answer.text)
 
+    def test_pdf_reference_is_reported_without_download_or_token(self):
+        payload = b'{"rows":[{"testname":"CBC","fileName":"private-CBC.PDF"},{"testname":"Culture","reqdno":"metadata-only"},{"testname":"LFT","reportUrl":"https://example.invalid/external.pdf"}]}'
+        with patch.object(app, "get_nims", return_value=payload) as upstream:
+            response = self.post()
+        self.assertEqual(upstream.call_count, 1)
+        self.assertEqual([r["pdf_reference"] for r in response.json()["reports"]],
+                         ["source_reference_present", "not_returned_by_rest", "not_returned_by_rest"])
+        for private in ("private-CBC", "metadata-only", "example.invalid"):
+            self.assertNotIn(private, response.text)
+
     def test_conflicting_cr_and_upstream_error_fail_closed(self):
         for failure in (b'{"crno":"000000000000002","rows":[{"testname":"Synthetic"}]}',
                         httpx.ConnectError("private network detail")):
