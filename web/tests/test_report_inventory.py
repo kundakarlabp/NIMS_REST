@@ -52,10 +52,25 @@ class InventoryTests(unittest.TestCase):
                 return httpx.Response(200, content=pdf_with_cr(CR))
             raise AssertionError("Unexpected destination")
         with httpx.Client(transport=httpx.MockTransport(upstream)) as client:
-            result = app.retrieve(CR, client)
-        self.assertEqual(result.verified, 1)
-        self.assertEqual([row["status"] for row in result.rows], ["verified", "metadata_only"])
+            rows, _, status = app.load_report_inventory(CR, client)
+        self.assertEqual(status, "verified")
+        self.assertEqual(len(rows), 2)
+        self.assertIsNone(app.report_url(rows[1]))
+        source = app.report_url(rows[0])
+        stamp = int(app.time.time())
+        reference = app.selected_report_ref(CR, rows[0], source, stamp)
+        selected_client = httpx.Client(transport=httpx.MockTransport(upstream))
+        with patch.object(app.httpx, "Client", return_value=selected_client):
+            blob = app.fetch_selected_report(CR, reference)
+        self.assertTrue(app.verify_pdf(blob, CR)[0])
         self.assertEqual(sum("PRINTREPORT" in str(r.url) for r in requests), 1)
+
+    def test_bulk_workflow_does_not_expand_to_inventory(self):
+        with patch.object(app, "load_catalogue", return_value=([{"testname": "CBC"}], False)), \
+             patch.object(app, "load_html_inventory", side_effect=AssertionError("bulk must not call inventory")):
+            result = app.retrieve(CR, None)
+        self.assertEqual(result.verified, 0)
+        self.assertEqual([row["status"] for row in result.rows], ["metadata_only"])
 
     def test_form_echo_and_wrong_patient_rejected(self):
         for body in (FORM.replace('name="patCrNo"', f'name="patCrNo" value="{CR}"'), html(OTHER)):
