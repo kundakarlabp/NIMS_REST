@@ -426,6 +426,7 @@ def fetch_mcp_catalogue(cr: str = Form(...), __=Depends(require_patient_access),
             {
                 "test": (first(row, TITLE_KEYS) or "Investigation report")[:140],
                 "source_date": first(row, DATE_KEYS)[:40],
+                "pdf_reference": ("source_reference_present" if report_url(row) else "not_returned_by_rest"),
             }
             for row in rows[:50]
         ],
