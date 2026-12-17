@@ -61,10 +61,11 @@ def lookup_report_catalogue(cr: str) -> dict:
     try:
         with httpx.Client(timeout=40, follow_redirects=False, trust_env=False) as client:
             response = client.post(ENDPOINT, data={"cr": cr}, headers={"Authorization": "Bearer " + token})
-            if response.status_code == 403:
-                return {"status": "nims_login_required"}
-            response.raise_for_status()
-            return {"status": "ok", **sanitize_inventory(response.json())}
+            if response.status_code != 200:
+                return {"status": {401: "authorization_required", 403: "nims_login_required",
+                                   503: "disabled_or_not_configured"}.get(response.status_code, "unavailable")}
+            result = sanitize_inventory(response.json())
+            return {"status": "ok" if result["rows_returned"] else "no_catalogue_rows", **result}
     except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError):
         return {"status": "unavailable", "message": "No report catalogue was retrieved."}
 
@@ -88,8 +89,8 @@ def read_verified_report_text(cr: str, selection: str) -> dict:
             response = client.post(REPORT_ENDPOINT, data={"cr": cr, "reference": selection},
                                    headers={"Authorization": "Bearer " + token})
         if response.status_code != 200:
-            status = {403: "nims_login_required", 404: "selection_changed", 410: "selection_expired",
-                      422: "identity_unverified_or_unsupported_pdf", 503: "disabled"}.get(
+            status = {401: "authorization_required", 403: "nims_login_required", 404: "selection_changed", 410: "selection_expired",
+                      422: "identity_unverified_or_unsupported_pdf", 503: "disabled_or_not_configured"}.get(
                           response.status_code, "unavailable"
                       )
             return {"status": status}
