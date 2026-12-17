@@ -1,10 +1,12 @@
 """Independent, staff-protected CR-number NIMS REST web viewer.
 
-Uses reportList and optional CR-wise report inventory; never
+Uses reportList, opt-in reportData and optional CR-wise report inventory; never
 bypasses hospital authentication or assumes catalogue metadata are results.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import hmac
 import io
@@ -490,6 +492,139 @@ REPORT_REF = re.compile(r"[0-9]{1,12}\.[a-f0-9]{64}", re.ASCII)
 REPORT_REF_TTL = 900
 
 
+REPORT_DATA_URL = "https://nimsts.edu.in/HBIMS/services/restful/invService/reportData"
+REPORT_DATA_PREFIX = "rest-report-data:"
+REPORT_DATA_REQ = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}", re.ASCII)
+PDF_REQ = re.compile(
+    r"\b(?:req\s*d\s*no|req(?:uisition)?\s*(?:no\.?|number|#)|request\s*(?:no\.?|number|#))\s*[:=\-]?\s*([A-Za-z0-9][A-Za-z0-9._/-]{0,127})(?![A-Za-z0-9._/-])",
+    re.I | re.ASCII,
+)
+
+
+def report_data_enabled():
+    # Separately authorized endpoint; never enable it from a request.
+    return os.getenv("NIMS_REST_REPORT_DATA_ENABLED", "").strip().lower() == "true"
+
+
+def report_data_requisition(row):
+    # Only the field established by Patient Tracker, not generic order aliases,
+    # filenames, HTML inventory report numbers, or fabricated identifiers.
+    if row.get("source_kind") == "cr_wise_inventory":
+        return ""
+    values = [v for k, v in row.items() if str(k).lower() == "reqdno"]
+    if len(values) != 1 or type(values[0]) not in (str, int):
+        return ""
+    req = str(values[0])
+    return req if REPORT_DATA_REQ.fullmatch(req) and ".." not in req else ""
+
+
+def selected_sources(rows):
+    """Opt-in requisition lookup only for an unambiguous uncapped REST row."""
+    reqs = [report_data_requisition(row) for row in rows]
+    rest_count = sum(row.get("source_kind") != "cr_wise_inventory" for row in rows)
+    return [
+        REPORT_DATA_PREFIX + req if (
+            report_data_enabled() and rest_count < 500 and req and reqs.count(req) == 1
+        ) else report_url(row)
+        for row, req in zip(rows, reqs)
+    ]
+
+
+def _unique_json_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("Ambiguous reportData JSON")
+        obj[key] = value
+    return obj
+
+
+def decode_report_data(body, cr, req, size_limit):
+    """Only a single PDFDATA object and standard base64 PDF are supported.
+    The actual live encoding remains to be confirmed before clinical activation.
+    """
+    try:
+        payload = json.loads(body, object_pairs_hook=_unique_json_object)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise ValueError("Unsupported reportData JSON") from None
+    if isinstance(payload, list):
+        if len(payload) != 1:
+            raise ValueError("Ambiguous reportData response")
+        payload = payload[0]
+    if not isinstance(payload, dict):
+        raise ValueError("Unsupported reportData response")
+    for key, value in payload.items():
+        normalized = key.lower()
+        if normalized in {k.lower() for k in CR_KEYS}:
+            if type(value) not in (str, int) or str(value) != cr:
+                raise IdentityConflict("Conflicting reportData patient identity")
+        if normalized in {"reqdno", "requisitionno", "requisition_no"}:
+            if type(value) not in (str, int) or str(value) != req:
+                raise IdentityConflict("Conflicting reportData requisition identity")
+    encoded = payload.get("PDFDATA")
+    if not isinstance(encoded, str) or not encoded:
+        raise ValueError("Missing PDFDATA")
+    if encoded.startswith("data:application/pdf;base64,"):
+        encoded = encoded[len("data:application/pdf;base64,"):]
+    encoded = re.sub(r"[ \t\r\n]", "", encoded)
+    if len(encoded) > 4 * ((size_limit + 2) // 3):
+        raise ValueError("PDFDATA exceeds size limit")
+    try:
+        blob = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        raise ValueError("Unsupported PDFDATA encoding") from None
+    if len(blob) > size_limit or not blob.startswith(b"%PDF-"):
+        raise ValueError("Invalid PDFDATA document")
+    return blob
+
+
+def fetch_report_data(client, cr, req, size_limit, *, max_pages):
+    """Fetch one selected requisition over the approved REST service.
+    Never follow redirects or use an inferred PRINTREPORT filename.
+    """
+    if not report_data_enabled() or not re.fullmatch(r"[0-9]{15}", cr) or not REPORT_DATA_REQ.fullmatch(req) or ".." in req:
+        raise ValueError("reportData is disabled or selection is invalid")
+    # Bound JSON before parsing. Additional space accommodates JSON escaping,
+    # base64 line wrapping and a small metadata envelope.
+    response_limit = 2 * size_limit + 65536
+    with client.stream(
+        "GET", REPORT_DATA_URL,
+        params={"crNo": cr, "reqDNo": req, "hosCode": os.getenv("NIMS_HOSPITAL_CODE", "33101")},
+        headers={"Accept": "application/json"}, follow_redirects=False,
+    ) as response:
+        if response.status_code in (401, 403) or (
+            response.is_redirect and "loginlogin.action" in response.headers.get("location", "").lower()
+        ):
+            raise PermissionError("Hospital login is required")
+        if response.is_redirect:
+            raise ValueError("Unexpected reportData redirect")
+        response.raise_for_status()
+        body = bytearray()
+        for chunk in response.iter_bytes():
+            if len(body) + len(chunk) > response_limit:
+                raise ValueError("reportData response exceeds size limit")
+            body.extend(chunk)
+    snippet = bytes(body[:12000]).lower()
+    if b"loginlogin.action" in snippet or (b"password" in snippet and b"captcha" in snippet):
+        raise PermissionError("NIMS returned its login page")
+    blob = decode_report_data(body, cr, req, size_limit)
+    matched, _, pdf = verify_pdf(blob, cr, max_pages=max_pages)
+    if not matched:
+        raise IdentityConflict("Original report patient identity could not be verified")
+    # A request parameter or echoed JSON field is not independent evidence.
+    # This new pathway requires the document itself to confirm both identities.
+    # Missing labels (including scans) are deliberately withheld.
+    requisitions = set()
+    for page_item in pdf.pages:
+        page_text = page_item.extract_text() or ""
+        if set(PDF_CR.findall(page_text)) != {cr}:
+            raise IdentityConflict("Original report page identity could not be verified")
+        requisitions.update(PDF_REQ.findall(page_text))
+    if requisitions != {req}:
+        raise IdentityConflict("Original report requisition could not be verified")
+    return blob
+
+
 def selected_report_ref(cr, row, source, timestamp, *, service_token=None):
     # Bind the exact CR, original URL, and NIMS row to an opaque handle.
     # It never contains the source URL or the NIMS file token.
@@ -512,17 +647,16 @@ def list_reports(cr: str = Form(...), __=Depends(require_patient_access), _=Depe
         return page("<div class='notice'>NIMS did not return a usable report list.</div>")
     stamp = int(time.time())
     items = []
-    for raw in rows:
+    for raw, source in zip(rows, selected_sources(rows)):
         title = escape((first(raw, TITLE_KEYS) or "Investigation report")[:160])
         date = escape(first(raw, DATE_KEYS)[:60])
-        source = report_url(raw)
         if source:
             ref = selected_report_ref(cr, raw, source, stamp)
             action = (
                 "<form method='post' action='/report'>"
                 "<input type='hidden' name='cr' value='" + cr + "'>"
                 "<input type='hidden' name='reference' value='" + ref + "'>"
-                "<button type='submit'>Open original PDF</button></form>"
+                "<button type='submit'>" + ("Request requisition PDF" if source.startswith(REPORT_DATA_PREFIX) else "Open original PDF") + "</button></form>"
             )
         else:
             action = "<small>No PDF reference in REST</small>"
@@ -545,13 +679,19 @@ def fetch_selected_report(cr, reference, *, service_token=None):
         with httpx.Client(timeout=httpx.Timeout(30, connect=10), follow_redirects=False) as client:
             rows, _, _ = load_report_inventory(cr, client)
             source = next(
-                (url for raw in rows if (url := report_url(raw)) and hmac.compare_digest(
+                (url for raw, url in zip(rows, selected_sources(rows)) if url and hmac.compare_digest(
                     selected_report_ref(cr, raw, url, stamp, service_token=service_token), reference
                 )), None,
             )
             if not source:
                 raise HTTPException(404, "Report selection changed; refresh the list")
-            return get_nims(client, source, 8_000_000 if service_token else 25_000_000)
+            size_limit = 8_000_000 if service_token else 25_000_000
+            if source.startswith(REPORT_DATA_PREFIX):
+                return fetch_report_data(client, cr, source[len(REPORT_DATA_PREFIX):], size_limit,
+                                         max_pages=12 if service_token else 1200)
+            return get_nims(client, source, size_limit)
+    except IdentityConflict:
+        raise HTTPException(422, "Original report identity could not be verified") from None
     except PermissionError:
         raise HTTPException(403, "This report requires the signed-in NIMS website") from None
     except (ValueError, httpx.HTTPError):
@@ -618,12 +758,12 @@ def mcp_pdf_enabled():
     return os.getenv("NIMS_MCP_PDF_TEXT_ENABLED", "").strip().lower() == "true"
 
 
-def mcp_catalogue_row(raw, cr, timestamp, service_token):
-    source = report_url(raw)
+def mcp_catalogue_row(raw, cr, timestamp, service_token, source):
     row = {
         "test": (first(raw, TITLE_KEYS) or "Investigation report")[:140],
         "source_date": first(raw, DATE_KEYS)[:40],
-        "pdf_reference": "source_reference_present" if source else "not_returned_by_rest",
+        "pdf_reference": ("requisition_lookup_available" if source and source.startswith(REPORT_DATA_PREFIX)
+                          else "source_reference_present" if source else "not_returned_by_rest"),
         **({"source_kind": "cr_wise_inventory", "collection_date": first(raw, COLLECTION_KEYS)[:40]} if raw.get("source_kind") == "cr_wise_inventory" else {}),
     }
     if source and mcp_pdf_enabled():
@@ -653,7 +793,8 @@ def fetch_mcp_catalogue(cr: str = Form(...), __=Depends(require_patient_access),
         "catalogue_may_be_capped": len(rows) >= 500,
         "catalogue_cr_evidence": "matched" if explicit_cr else "no CR returned",
         "truncated": len(rows) > 50,
-        "reports": [mcp_catalogue_row(raw, cr, timestamp, service_token) for raw in rows[:50]],
+        "reports": [mcp_catalogue_row(raw, cr, timestamp, service_token, source)
+                    for raw, source in list(zip(rows, selected_sources(rows)))[:50]],
     }))
 
 
