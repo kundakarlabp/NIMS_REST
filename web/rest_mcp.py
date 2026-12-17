@@ -38,7 +38,7 @@ def sanitize_inventory(payload):
              **({"source_kind": "cr_wise_inventory", "collection_date": clean(row.get("collection_date"), 40)} if row.get("source_kind") == "cr_wise_inventory" else {}),
              "pdf_reference": (
                  row["pdf_reference"] if row.get("pdf_reference") in
-                 ("source_reference_present", "not_returned_by_rest") else "unknown"
+                 ("source_reference_present", "not_returned_by_rest", "requisition_lookup_available") else "unknown"
              ), **({"selection": row["selection"]} if (
                  os.getenv("NIMS_MCP_PDF_TEXT_ENABLED", "").strip().lower() == "true"
                  and isinstance(row.get("selection"), str) and REFERENCE.fullmatch(row["selection"])
