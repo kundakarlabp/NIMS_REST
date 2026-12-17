@@ -7,7 +7,7 @@ This is a **standalone NIMS_REST web app**. It does not connect to NIMS-Chrome, 
 1. Link the private GitHub repository `kundakarlabp/NIMS_REST` to the confirmed Render workspace.
 2. Deploy the `main` branch using the root `render.yaml` Blueprint on the **Free** plan.
 3. Leave `NIMS_PATIENT_ACCESS_ENABLED=false`. No staff secrets or hospital credentials are needed for the initial deployment.
-4. Visit the Render HTTPS URL. `GET /health` should return `{"status":"ok"}`; the homepage displays a **preview-only** notice with the CR form disabled.
+4. Visit the Render HTTPS URL. `GET /health` should return `status: ok` and `scope: process_liveness_only` (with the installed app.py Git blob fingerprint); the homepage displays a **preview-only** notice with the CR form disabled.
 5. Confirm `POST /fetch` and `GET /download/anything` both return HTTP **503**, even when credentials are supplied.
 
 The backend uses a default-off switch: if `NIMS_PATIENT_ACCESS_ENABLED` is absent or anything other than `true`, clinical retrieval and downloads are disabled. It cannot upload to Drive in preview mode because Drive upload runs only after an allowed fetch.
