@@ -76,7 +76,8 @@ class ReportDataTests(unittest.TestCase):
         upstream_client = httpx.Client(transport=httpx.MockTransport(handler))
         with patch.object(app.httpx, "Client", return_value=upstream_client):
             return self.client.post(path, data={"cr": CR, **data},
-                                    auth=self.auth, headers=self.headers if "/mcp/" in path else {})
+                                    auth=None if "/mcp/" in path else self.auth,
+                                    headers=self.headers if "/mcp/" in path else {})
 
     def get_selection(self, handler, *, mcp=False):
         path = "/api/v1/mcp/catalogue" if mcp else "/reports"
