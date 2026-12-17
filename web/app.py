@@ -19,11 +19,13 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from html import escape
+from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, Form, Header, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pypdf import PdfReader, PdfWriter
 
@@ -73,6 +75,19 @@ def protect(response):
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["X-Content-Type-Options"] = "nosniff"
     return response
+
+@app.middleware("http")
+async def secure_response_headers(request, call_next):
+    # Apply to error responses too; clinical form values and selections
+    # must not be cached even when upstream or authorization fails.
+    return protect(await call_next(request))
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request, exc):
+    # FastAPI's default validation response can echo supplied identifiers.
+    return protect(JSONResponse({"detail": "Invalid request parameters"}, status_code=422))
+
 
 def first(obj, keys):
     if not isinstance(obj, dict):
@@ -477,9 +492,26 @@ def page(body, *, allow_fetch=True):
                "<button type='submit' formaction='/fetch'" + disabled + ">Fetch all available PDFs</button></form>" + body + "</main></body></html>")
     return protect(HTMLResponse(content))
 
+def source_blob_fingerprint():
+    # Same algorithm as a Git SHA-1 blob ID; this fingerprints the installed
+    # Python file, not a deployment label supplied through the environment.
+    data = Path(__file__).read_bytes()
+    return hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data,
+                        usedforsecurity=False).hexdigest()
+
+
+# Pin at startup so editing a file on disk cannot attest a different running build.
+APP_SOURCE_BLOB = source_blob_fingerprint()
+
+
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    # No network calls, flags, credentials, identifiers or report data.
+    # Process liveness is deliberately not a clinical readiness signal.
+    return {"status": "ok", "scope": "process_liveness_only",
+            "app_source_git_blob": APP_SOURCE_BLOB,
+            "retrieval_contract": "selected-rest-reportdata-v1",
+            "clinical_retrieval_verified": False}
 
 @app.get("/")
 def home(c: HTTPBasicCredentials | None = Depends(basic)):
@@ -643,7 +675,9 @@ def list_reports(cr: str = Form(...), __=Depends(require_patient_access), _=Depe
     try:
         with httpx.Client(timeout=httpx.Timeout(30, connect=10), follow_redirects=False) as client:
             rows, explicit_cr, inventory_status = load_report_inventory(cr, client)
-    except (PermissionError, ValueError, httpx.HTTPError):
+    except PermissionError:
+        return page("<div class='notice'>NIMS hospital authentication is required.</div>")
+    except (ValueError, httpx.HTTPError):
         return page("<div class='notice'>NIMS did not return a usable report list.</div>")
     stamp = int(time.time())
     items = []
@@ -663,6 +697,8 @@ def list_reports(cr: str = Form(...), __=Depends(require_patient_access), _=Depe
         items.append("<li><strong>" + title + "</strong> " + date + action + "</li>")
     identity = "NIMS returned a matching CR." if explicit_cr else "NIMS did not return a CR in the list. The original PDF must confirm it."
     detail = " This list may be capped." if len(rows) >= 500 else ""
+    if not rows:
+        detail += " No catalogue rows returned; absence of reports is not established."
     if inventory_status != "disabled":
         detail += " CR-wise inventory: " + escape(inventory_status) + "."
     return page("<h2>Report list</h2><p>" + str(len(rows)) + " listed. " + identity + detail +
@@ -718,7 +754,8 @@ def fetch(cr: str = Form(...), __=Depends(require_patient_access), _=Depends(req
         with httpx.Client(timeout=httpx.Timeout(30, connect=10), follow_redirects=False) as client:
             result = retrieve(cr, client)
     except (ValueError, PermissionError, httpx.HTTPError) as exc:
-        message = "NIMS hospital authentication is required." if isinstance(exc, PermissionError) else str(exc)
+        message = ("NIMS hospital authentication is required." if isinstance(exc, PermissionError)
+                   else "NIMS retrieval failed or returned an invalid response.")
         return page("<div class='notice'>" + escape(message) + "</div>")
     token = remember(result)
     if result.pdf:
