@@ -2,6 +2,8 @@ package org.kundakarlab.nimsfastsummarymobile.data.export
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertSame
+import org.json.JSONObject
 import org.junit.Test
 import org.kundakarlab.nimsfastsummarymobile.ui.models.Abnormality
 import org.kundakarlab.nimsfastsummarymobile.ui.models.UiCultureRow
@@ -10,6 +12,17 @@ import org.kundakarlab.nimsfastsummarymobile.ui.models.UiSourceReport
 import org.kundakarlab.nimsfastsummarymobile.ui.models.UiSummary
 
 class ChatGptExportBuilderTest {
+
+    @Test
+    fun optionalQuestionDoesNotReplaceOrMutateReviewedReport() {
+        val original = ChatGptExportBundle("Clinical report", "Review this report", JSONObject())
+        assertSame(original, ChatGptExportBuilder.withQuestion(original, "   "))
+        val focused = ChatGptExportBuilder.withQuestion(original, "  Compare creatinine values  ")
+        assertEquals("Question to prioritize: Compare creatinine values\n\nReview this report", focused.promptWithJson)
+        assertEquals("Review this report", original.promptWithJson)
+        assertSame(original.structuredJson, focused.structuredJson)
+    }
+
 
     @Test
     fun buildsStructuredJsonWithAbnormalHighlightsCulturesAndPhysicianNote() {
