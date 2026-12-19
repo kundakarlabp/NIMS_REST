@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.PersistableBundle
 import org.json.JSONArray
 import org.json.JSONObject
 import org.kundakarlab.nimsfastsummarymobile.ui.models.Abnormality
@@ -141,30 +142,34 @@ object ChatGptExportBuilder {
         )
     }
 
-    fun shareToChatGpt(context: Context, bundle: ChatGptExportBundle): String {
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText(bundle.shareSubject, bundle.promptWithJson))
+    fun withQuestion(bundle: ChatGptExportBundle, question: String): ChatGptExportBundle {
+        val selectedQuestion = question.trim().take(500)
+        if (selectedQuestion.isEmpty()) return bundle
+        return bundle.copy(promptWithJson = "Question to prioritize: $selectedQuestion\n\n${bundle.promptWithJson}")
+    }
 
-        val baseIntent = Intent(Intent.ACTION_SEND).apply {
+    fun copyReviewedPrompt(context: Context, bundle: ChatGptExportBundle) {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = ClipData.newPlainText("NIMS clinical prompt", bundle.promptWithJson)
+        clip.description.extras = PersistableBundle().apply {
+            putBoolean("android.content.extra.IS_SENSITIVE", true)
+        }
+        clipboard.setPrimaryClip(clip)
+    }
+
+    fun shareToChatGpt(context: Context, bundle: ChatGptExportBundle): String {
+        val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, bundle.shareSubject)
+            setPackage(CHATGPT_PACKAGE)
+            putExtra(Intent.EXTRA_SUBJECT, "NIMS clinical prompt")
             putExtra(Intent.EXTRA_TEXT, bundle.promptWithJson)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-
-        val directChatGpt = Intent(baseIntent).apply { `package` = CHATGPT_PACKAGE }
-        val resolvedChatGpt = context.packageManager.resolveActivity(directChatGpt, 0)
-        return if (resolvedChatGpt != null) {
-            runCatching {
-                context.startActivity(directChatGpt)
-                "Copied prompt + JSON and opened ChatGPT."
-            }.getOrElse {
-                context.startActivity(Intent.createChooser(baseIntent, "Share NIMS REST JSON to ChatGPT").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                "Copied prompt + JSON; select ChatGPT in share sheet."
-            }
-        } else {
-            context.startActivity(Intent.createChooser(baseIntent, "Share NIMS REST JSON to ChatGPT").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            "Copied prompt + JSON; choose ChatGPT or another app."
+        return runCatching {
+            context.startActivity(intent)
+            "Opened ChatGPT. Review the message there before sending."
+        }.getOrElse {
+            "ChatGPT could not accept the share. Use Copy to paste it yourself."
         }
     }
 }

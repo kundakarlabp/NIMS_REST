@@ -341,6 +341,12 @@ class NimsRestViewModel(application: Application) : AndroidViewModel(application
         fetchJob?.cancel()
     }
 
+    fun buildChatGptBundleForShare(): ChatGptExportBundle? {
+        val state = _uiState.value
+        if (state.isFetching || state.activeCr.isBlank() || state.crInput != state.activeCr) return null
+        return buildChatGptBundle()
+    }
+
     fun buildChatGptBundle(): ChatGptExportBundle? {
         val state = _uiState.value
         val summary = state.uiSummary ?: return null

@@ -16,6 +16,8 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -34,6 +36,7 @@ import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Science
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -45,12 +48,16 @@ import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -70,6 +77,7 @@ import com.example.ui.theme.HighDensityPrimaryContainer
 import com.example.ui.theme.HighDensitySurface
 import com.example.ui.theme.HighDensityTheme
 import org.kundakarlab.nimsfastsummarymobile.data.export.ChatGptExportBuilder
+import org.kundakarlab.nimsfastsummarymobile.data.export.ChatGptExportBundle
 import org.kundakarlab.nimsfastsummarymobile.ui.NimsRestViewModel
 import org.kundakarlab.nimsfastsummarymobile.ui.screens.CulturesScreen
 import org.kundakarlab.nimsfastsummarymobile.ui.screens.HighDensityHeader
@@ -153,14 +161,50 @@ private fun NimsRestApp(
         }
     }
 
+    var sharePreview by remember(state.uiSummary, state.crInput) { mutableStateOf<ChatGptExportBundle?>(null) }
+    var clinicalQuestion by remember(sharePreview) { mutableStateOf("") }
     val triggerShareChatGpt: () -> Unit = {
-        val bundle = viewModel.buildChatGptBundle()
+        val bundle = viewModel.buildChatGptBundleForShare()
         if (bundle == null) {
-            viewModel.showMessage("Fetch CR results first before sending to ChatGPT.")
+            viewModel.showMessage("Fetch results for the CR shown before sharing to ChatGPT.")
         } else {
-            val status = ChatGptExportBuilder.shareToChatGpt(context, bundle)
-            viewModel.showMessage(status)
+            sharePreview = bundle
         }
+    }
+
+    sharePreview?.let { bundle ->
+        val preview = ChatGptExportBuilder.withQuestion(bundle, clinicalQuestion)
+        AlertDialog(
+            onDismissRequest = { sharePreview = null },
+            title = { Text("Review before opening ChatGPT") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text("Includes the CR and clinical details. Continue only in an approved ChatGPT conversation.")
+                    OutlinedTextField(
+                        value = clinicalQuestion,
+                        onValueChange = { clinicalQuestion = it.take(500) },
+                        label = { Text("Question (optional)") },
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+                    )
+                    Text(preview.promptWithJson, style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.showMessage(ChatGptExportBuilder.shareToChatGpt(context, preview))
+                }) { Text("Open ChatGPT") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { sharePreview = null }) { Text("Cancel") }
+                    TextButton(onClick = {
+                        ChatGptExportBuilder.copyReviewedPrompt(context, preview)
+                        sharePreview = null
+                        viewModel.showMessage("Copied. Paste into your approved ChatGPT conversation.")
+                    }) { Text("Copy") }
+                }
+            }
+        )
     }
 
     val openDriveFolder: (String) -> Unit = { url ->
